@@ -16,6 +16,9 @@ updates:
       # typescript-eslint names the newest TypeScript it supports.
       - dependency-name: "typescript"
         update-types: ["version-update:semver-major", "version-update:semver-minor"]
+      # Version 4 needs Node.js 24.5, the documents promise 22.22 and later.
+      - dependency-name: "@vscode/test-electron"
+        update-types: ["version-update:semver-major"]
 
   - package-ecosystem: github-actions
     directory: "/"
