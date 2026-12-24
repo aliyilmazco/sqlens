@@ -1,74 +1,67 @@
 import * as vscode from "vscode";
 import { AnalysisCache } from "../analysis/analysisCache";
+import { isFor } from "../analysis/suppression";
+import { hasProjectSettings } from "../utils/ruleSettings";
+import { mapValueEditsToSource, parsePhpStringLiteral, TextEdit } from "../utils/phpLiteral";
+import { computeQuickFixes, QueryContext, QuickFix } from "./quickFixes";
+import { fromVsRange, locateDocumentQueries } from "./queryRanges";
+import { LocatedQuery, rangesEqual } from "./sqlLocation";
 
-export interface QuickFix {
-  title: string;
-  newText: string;
+export { computeQuickFixes } from "./quickFixes";
+export type { QuickFix } from "./quickFixes";
+
+/** Whitespace- and backslash-insensitive comparison of two SQL texts. */
+function sameSql(a: string, b: string): boolean {
+  const norm = (s: string) => s.replace(/\\/g, "").replace(/\s+/g, " ").trim();
+  return norm(a) === norm(b);
 }
 
 /**
- * Compute quick-fix suggestions for a given SQL string and rule type.
- * Pure function — testable without VS Code runtime.
+ * Edits (offsets relative to `literalText`) applying `fix` to the SQL inside a
+ * plain PHP string literal, or null when the source is not a single plain
+ * literal (concatenation, interpolation, variable) or the literal does not
+ * hold `expectedSql`. Pure: exported for tests.
  */
-export function computeQuickFixes(sql: string, ruleType: string): QuickFix[] {
-  switch (ruleType) {
-    case "NULL_COMPARISON":
-      return fixNullComparison(sql);
-    case "UNION_VS_UNION_ALL":
-      return fixUnionAll(sql);
-    case "REDUNDANT_DISTINCT":
-      return fixRedundantDistinct(sql);
-    case "COUNT_FOR_EXISTS":
-      return fixCountForExists(sql);
-    default:
-      return [];
+export function literalEditsForFix(
+  literalText: string,
+  ruleType: string,
+  expectedSql?: string,
+  call?: QueryContext
+): Array<{ fix: QuickFix; edits: TextEdit[] }> {
+  const literal = parsePhpStringLiteral(literalText);
+  if (!literal) {
+    return [];
   }
-}
-
-function fixNullComparison(sql: string): QuickFix[] {
-  let fixed = sql;
-  let changed = false;
-
-  // Replace != NULL and <> NULL with IS NOT NULL (must come before = NULL)
-  if (/(!= *|<> *)NULL\b/i.test(fixed)) {
-    fixed = fixed.replace(/(!= *|<> *)NULL\b/gi, "IS NOT NULL");
-    changed = true;
+  if (expectedSql !== undefined && !sameSql(literal.value, expectedSql)) {
+    return [];
   }
-
-  // Replace = NULL with IS NULL
-  if (/(= *)NULL\b/i.test(fixed)) {
-    fixed = fixed.replace(/(= *)NULL\b/gi, "IS NULL");
-    changed = true;
+  const results: Array<{ fix: QuickFix; edits: TextEdit[] }> = [];
+  for (const fix of computeQuickFixes(literal.value, ruleType, call)) {
+    const edits = mapValueEditsToSource(literal, fix.edits);
+    if (edits && edits.length > 0) {
+      results.push({ fix, edits });
+    }
   }
-
-  if (!changed) { return []; }
-  return [{ title: "Fix NULL comparison (use IS NULL / IS NOT NULL)", newText: fixed }];
+  return results;
 }
 
-function fixUnionAll(sql: string): QuickFix[] {
-  if (!/\bUNION\b(?!\s+ALL)/i.test(sql)) { return []; }
-  const fixed = sql.replace(/\bUNION\b(?!\s+ALL)/gi, "UNION ALL");
-  return [{ title: "Replace UNION with UNION ALL", newText: fixed }];
-}
-
-function fixRedundantDistinct(sql: string): QuickFix[] {
-  if (!/\bSELECT\s+DISTINCT\b/i.test(sql)) { return []; }
-  const fixed = sql.replace(/\bSELECT\s+DISTINCT\b/i, "SELECT");
-  return [{ title: "Remove redundant DISTINCT", newText: fixed }];
-}
-
-function fixCountForExists(sql: string): QuickFix[] {
-  // Transform SELECT COUNT(*) FROM ... WHERE ... into SELECT EXISTS(SELECT 1 FROM ... WHERE ...)
-  const match = sql.match(/\bSELECT\s+COUNT\s*\(\s*\*?\s*\)\s+(FROM\b.*)/i);
-  if (!match) { return []; }
-  const fixed = `SELECT EXISTS(SELECT 1 ${match[1]})`;
-  return [{ title: "Replace COUNT(*) with EXISTS for existence check", newText: fixed }];
+/** Actions that silence findings, by how far they reach. */
+interface IgnoreActions {
+  query: vscode.CodeAction[];
+  file: vscode.CodeAction[];
+  everywhere: vscode.CodeAction[];
 }
 
 export class QuickFixProvider implements vscode.CodeActionProvider {
-  static readonly providedCodeActionKinds = [vscode.CodeActionKind.QuickFix];
+  static readonly providedCodeActionKinds = [
+    vscode.CodeActionKind.QuickFix,
+    vscode.CodeActionKind.RefactorRewrite,
+  ];
 
-  constructor(private cache: AnalysisCache) {}
+  constructor(
+    private cache: AnalysisCache,
+    private readonly isEnabled: () => boolean = () => true
+  ) {}
 
   provideCodeActions(
     document: vscode.TextDocument,
@@ -76,36 +69,89 @@ export class QuickFixProvider implements vscode.CodeActionProvider {
     context: vscode.CodeActionContext,
     _token: vscode.CancellationToken
   ): vscode.CodeAction[] {
-    const actions: vscode.CodeAction[] = [];
-
-    for (const diagnostic of context.diagnostics) {
-      if (diagnostic.source !== "SQLens") { continue; }
-
-      const ruleType = String(diagnostic.code);
-      const uri = document.uri.toString();
-      const code = document.getText();
-      const result = this.cache.getDetection(uri, document.version, code);
-
-      const query = result.queries.find(q => q.line - 1 === diagnostic.range.start.line);
-      if (!query) { continue; }
-
-      const fixes = computeQuickFixes(query.sql, ruleType);
-      for (const fix of fixes) {
-        const action = new vscode.CodeAction(fix.title, vscode.CodeActionKind.QuickFix);
-        action.diagnostics = [diagnostic];
-        action.isPreferred = true;
-
-        // Replace the SQL string within the source range
-        const edit = new vscode.WorkspaceEdit();
-        const sqlInSource = document.getText(diagnostic.range);
-        const newSource = sqlInSource.replace(query.sql, fix.newText);
-        edit.replace(document.uri, diagnostic.range, newSource);
-        action.edit = edit;
-
-        actions.push(action);
-      }
+    const diagnostics = context.diagnostics.filter((d) => d.source === "SQLens");
+    if (diagnostics.length === 0 || !this.isEnabled()) {
+      return [];
     }
 
-    return actions;
+    const located = locateDocumentQueries(this.cache, document);
+    const fixes: vscode.CodeAction[] = [];
+    const ignores: IgnoreActions = { query: [], file: [], everywhere: [] };
+    for (const diagnostic of diagnostics) {
+      const target = this.findQuery(located, diagnostic.range);
+      if (!target) {
+        continue; // stale diagnostic (document changed since it was computed)
+      }
+      if (target.exact) {
+        fixes.push(...this.fixesFor(document, diagnostic, target));
+      }
+      this.addIgnoreActions(ignores, document, diagnostic, target, located);
+    }
+    return [...fixes, ...ignores.query, ...ignores.file, ...ignores.everywhere]
+      .filter((action) => !context.only || context.only.contains(action.kind!));
+  }
+
+  private fixesFor(document: vscode.TextDocument, diagnostic: vscode.Diagnostic, target: LocatedQuery): vscode.CodeAction[] {
+    const literalStart = document.offsetAt(diagnostic.range.start);
+    const literalText = document.getText(diagnostic.range);
+    const found = literalEditsForFix(literalText, String(diagnostic.code), target.query.sql, target.query);
+    return found.map(({ fix, edits }) => {
+      const kind = fix.kind === "refactor" ? vscode.CodeActionKind.RefactorRewrite : vscode.CodeActionKind.QuickFix;
+      const action = this.editAction(document, diagnostic, fix.title, edits.map((edit) => (
+        { ...edit, start: literalStart + edit.start, end: literalStart + edit.end }
+      )), kind);
+      action.isPreferred = fix.isPreferred;
+      return action;
+    });
+  }
+
+  /** Ways to silence the finding: a comment for the query, one for the file, and the settings. */
+  private addIgnoreActions(
+    actions: IgnoreActions,
+    document: vscode.TextDocument,
+    diagnostic: vscode.Diagnostic,
+    { query }: LocatedQuery,
+    located: readonly LocatedQuery[]
+  ): void {
+    const rule = String(diagnostic.code);
+    const comments = this.cache.getIgnoreComments(document.uri.toString(), document.version, document.getText());
+    const queryEdit = comments.queryEdit(rule, query);
+    if (queryEdit) {
+      const isShared = located.some(({ query: other }) => other !== query && isFor(queryEdit.directive, other));
+      const target = isShared ? "the queries on this line" : "this query";
+      actions.query.push(this.editAction(document, diagnostic, `SQLens: Ignore ${rule} for ${target}`, [queryEdit]));
+    }
+    const fileEdit = comments.fileEdit(rule);
+    if (fileEdit) {
+      actions.file.push(this.editAction(document, diagnostic, `SQLens: Ignore ${rule} in this file`, [fileEdit]));
+    }
+    const title = `SQLens: Disable rule ${rule} ${hasProjectSettings() ? "in this workspace" : "in the user settings"}`;
+    const disable = new vscode.CodeAction(title, vscode.CodeActionKind.QuickFix);
+    disable.diagnostics = [diagnostic];
+    disable.command = { title, command: "sqlens.disableRule", arguments: [rule] };
+    actions.everywhere.push(disable);
+  }
+
+  /** An action that replaces text; the offsets are those of the document. */
+  private editAction(
+    document: vscode.TextDocument,
+    diagnostic: vscode.Diagnostic,
+    title: string,
+    edits: readonly TextEdit[],
+    kind = vscode.CodeActionKind.QuickFix
+  ): vscode.CodeAction {
+    const action = new vscode.CodeAction(title, kind);
+    action.diagnostics = [diagnostic];
+    action.edit = new vscode.WorkspaceEdit();
+    for (const { start, end, text } of edits) {
+      action.edit.replace(document.uri, new vscode.Range(document.positionAt(start), document.positionAt(end)), text);
+    }
+    return action;
+  }
+
+  /** The query the diagnostic was reported for. */
+  private findQuery(located: LocatedQuery[], range: vscode.Range): LocatedQuery | undefined {
+    const wanted = fromVsRange(range);
+    return located.find((l) => rangesEqual(l.range, wanted));
   }
 }

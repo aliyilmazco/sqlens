@@ -1,6 +1,6 @@
 import * as assert from "assert";
 import { AntiPatternDetector } from "../analysis/antiPatterns";
-import { SQLCall } from "../analysis/phpAst";
+import { createDefaultSafetySignals, SQLCall } from "../analysis/phpAst";
 
 suite("AntiPatternDetector Test Suite", () => {
   let detector: AntiPatternDetector;
@@ -23,6 +23,7 @@ suite("AntiPatternDetector Test Suite", () => {
       loopType: null,
       surroundingCode: "",
       usesSprintfInterpolation: false,
+      safetySignals: createDefaultSafetySignals(),
       ...overrides,
     };
   }
@@ -111,7 +112,7 @@ suite("AntiPatternDetector Test Suite", () => {
     assert.ok(!injection, "Should not flag safe query");
   });
 
-  test("detects ezSQL missing escape", () => {
+  test("ezSQL with direct user input reports one SQL_INJECTION (no duplicate EZSQL_NO_ESCAPE)", () => {
     const call = makeSQLCall({
       sql: "SELECT * FROM users WHERE name = $_POST['name']",
       framework: "ezsql",
@@ -119,19 +120,44 @@ suite("AntiPatternDetector Test Suite", () => {
       isSafe: false,
     });
     const patterns = detector.detectAntiPatterns(call);
-    const noEscape = patterns.find((p) => p.type === "EZSQL_NO_ESCAPE");
+    assert.ok(patterns.some((p) => p.type === "SQL_INJECTION" && p.severity === "error"));
+    assert.ok(!patterns.some((p) => p.type === "EZSQL_NO_ESCAPE"), "root cause reported once");
+  });
+
+  test("detects ezSQL missing escape for a dynamic value of unknown origin", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM users WHERE name = '$name'",
+      variables: ["$name"],
+      framework: "ezsql",
+      method: "get_results",
+    });
+    const noEscape = detector.detectAntiPatterns(call).find((p) => p.type === "EZSQL_NO_ESCAPE");
     assert.ok(noEscape, "Should detect missing escape in ezSQL");
+    assert.strictEqual(noEscape!.severity, "warning");
   });
 
   test("detects ezSQL cache bypass with RAND()", () => {
     const call = makeSQLCall({
-      sql: "SELECT * FROM users ORDER BY RAND()",
+      sql: "SELECT id FROM users WHERE RAND() < 0.1",
       framework: "ezsql",
       method: "query",
     });
     const patterns = detector.detectAntiPatterns(call);
     const cacheBypass = patterns.find((p) => p.type === "EZSQL_CACHE_BYPASS");
     assert.ok(cacheBypass, "Should detect RAND() cache bypass");
+  });
+
+  test("reports ezSQL ORDER BY RAND() once, as ORDER_BY_RAND with the cache note", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM users ORDER BY RAND()",
+      framework: "ezsql",
+      method: "query",
+    });
+    const patterns = detector.detectAntiPatterns(call);
+    const orderByRand = patterns.find((p) => p.type === "ORDER_BY_RAND");
+    assert.ok(orderByRand, "Should report ORDER_BY_RAND");
+    assert.ok(/ezSQL/.test(orderByRand!.message), "ORDER_BY_RAND message should mention the ezSQL cache");
+    assert.ok(!patterns.find((p) => p.type === "EZSQL_CACHE_BYPASS"), "Should not duplicate it as EZSQL_CACHE_BYPASS");
   });
 
   test("detects ezSQL error suppression", () => {
@@ -182,6 +208,58 @@ suite("AntiPatternDetector Test Suite", () => {
     assert.ok(found, "Should detect sprintf taint");
   });
 
+  test("does not flag numeric sprintf placeholders as taint", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM users WHERE id = %d",
+      usesSprintfInterpolation: true,
+      safetySignals: {
+        ...createDefaultSafetySignals(),
+        hasNumericValidation: true,
+        hasLegacySafeHandling: true,
+        sprintfPlaceholderTypes: ["d"],
+      },
+    });
+    const patterns = detector.detectAntiPatterns(call);
+    const found = patterns.find((p) => p.type === "SPRINTF_TAINT");
+    assert.ok(!found, "Should not flag numeric sprintf placeholders");
+  });
+
+  test("does not flag escaped string sprintf placeholders as taint", () => {
+    const call = makeSQLCall({
+      sql: "SELECT COUNT(*) FROM users WHERE name = '%s'",
+      usesSprintfInterpolation: true,
+      surroundingCode: '$safe = $cms->escapeString($_POST["name"]); sprintf("SELECT COUNT(*) FROM users WHERE name = \'%s\'", $safe)',
+      safetySignals: {
+        ...createDefaultSafetySignals(),
+        hasEscaping: true,
+        hasLegacySafeHandling: true,
+        sprintfPlaceholderTypes: ["s"],
+      },
+    });
+    const patterns = detector.detectAntiPatterns(call);
+    const found = patterns.find((p) => p.type === "SPRINTF_TAINT");
+    assert.ok(!found, "Should not flag escaped string sprintf placeholders");
+  });
+
+  test("does not flag SQL injection for numerically validated tainted input", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM users WHERE id = %d",
+      isSafe: true,
+      usesSprintfInterpolation: true,
+      safetySignals: {
+        ...createDefaultSafetySignals(),
+        hasNumericValidation: true,
+        hasLegacySafeHandling: true,
+        hasTaintFlow: true,
+        taintRisk: "HIGH",
+        sprintfPlaceholderTypes: ["d"],
+      },
+    });
+    const patterns = detector.detectAntiPatterns(call);
+    const found = patterns.find((p) => p.type === "SQL_INJECTION");
+    assert.ok(!found, "Should not flag numerically validated tainted input");
+  });
+
   test("detects deprecated mysql_* functions", () => {
     const call = makeSQLCall({
       sql: "SELECT * FROM users",
@@ -192,15 +270,26 @@ suite("AntiPatternDetector Test Suite", () => {
     assert.ok(found, "Should detect deprecated mysql_*");
   });
 
-  test("detects WordPress without prepare", () => {
+  test("does not ask for prepare() on a fully static WordPress query", () => {
     const call = makeSQLCall({
       sql: "SELECT * FROM wp_posts WHERE status = 'publish'",
       framework: "wordpress",
       method: "get_results",
     });
     const patterns = detector.detectAntiPatterns(call);
-    const found = patterns.find((p) => p.type === "WPDB_NO_PREPARE");
+    assert.ok(!patterns.some((p) => p.type === "WPDB_NO_PREPARE"), "static SQL needs no prepare()");
+  });
+
+  test("detects WordPress without prepare for a dynamic value", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM wp_posts WHERE status = '$status'",
+      variables: ["$status"],
+      framework: "wordpress",
+      method: "get_results",
+    });
+    const found = detector.detectAntiPatterns(call).find((p) => p.type === "WPDB_NO_PREPARE");
     assert.ok(found, "Should detect wpdb without prepare");
+    assert.strictEqual(found!.severity, "warning");
   });
 
   test("does not flag WordPress prepare method", () => {
@@ -214,15 +303,26 @@ suite("AntiPatternDetector Test Suite", () => {
     assert.ok(!found, "Should not flag prepare method");
   });
 
-  test("detects Laravel raw without binding", () => {
+  test("does not flag a static Laravel raw expression", () => {
     const call = makeSQLCall({
       sql: "SELECT * FROM users ORDER BY name",
       framework: "laravel-db",
       method: "raw",
     });
     const patterns = detector.detectAntiPatterns(call);
-    const found = patterns.find((p) => p.type === "LARAVEL_RAW_NO_BINDING");
+    assert.ok(!patterns.some((p) => p.type === "LARAVEL_RAW_NO_BINDING"));
+  });
+
+  test("detects Laravel raw without binding for a dynamic part", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM users ORDER BY $column",
+      variables: ["$column"],
+      framework: "laravel-db",
+      method: "raw",
+    });
+    const found = detector.detectAntiPatterns(call).find((p) => p.type === "LARAVEL_RAW_NO_BINDING");
     assert.ok(found, "Should detect Laravel raw without binding");
+    assert.strictEqual(found!.severity, "warning");
   });
 
   test("does not flag Laravel raw with binding", () => {
@@ -502,6 +602,7 @@ suite("AntiPatternDetector Test Suite", () => {
   test("detects COUNT for EXISTS", () => {
     const call = makeSQLCall({
       sql: "SELECT COUNT(*) FROM orders WHERE user_id = 1",
+      method: "get_var",
       surroundingCode: '$count = $db->get_var("..."); if ($count > 0) {',
     });
     const patterns = detector.detectAntiPatterns(call);
@@ -685,6 +786,23 @@ suite("AntiPatternDetector Test Suite", () => {
     const patterns = detector.detectAntiPatterns(call);
     const found = patterns.find((p) => p.type === "SUGGEST_PREPARED_STMT");
     assert.ok(!found, "Should not suggest prepared stmt for bound query");
+  });
+
+  test("still suggests prepared statements for legacy-safe escaping", () => {
+    const call = makeSQLCall({
+      sql: "SELECT * FROM translations WHERE value = '%s'",
+      variables: ["$value"],
+      usesSprintfInterpolation: true,
+      safetySignals: {
+        ...createDefaultSafetySignals(),
+        hasEscaping: true,
+        hasLegacySafeHandling: true,
+        sprintfPlaceholderTypes: ["s"],
+      },
+    });
+    const patterns = detector.detectAntiPatterns(call);
+    const found = patterns.find((p) => p.type === "SUGGEST_PREPARED_STMT");
+    assert.ok(found, "Should still suggest prepared statements for legacy-safe escaping");
   });
 
   test("detects hardcoded credentials", () => {

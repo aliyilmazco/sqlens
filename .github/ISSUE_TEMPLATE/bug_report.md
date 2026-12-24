@@ -19,14 +19,16 @@ Steps to reproduce the behavior:
 A clear and concise description of what you expected to happen.
 
 **PHP Code Sample**
+For a wrong or a missing finding, the shortest code that shows it, and the name of the rule (e.g. `SQL_INJECTION`).
+Please replace names and values from your own project.
 ```php
 // Minimal PHP code that reproduces the issue
 ```
 
 **Environment**
 - VS Code version: [e.g. 1.103.0]
-- SQLens version: [e.g. 0.0.1]
-- OS: [e.g. macOS 15, Ubuntu 24.04]
+- SQLens version: [e.g. 1.1.0]
+- OS: [e.g. Windows 11, macOS 27, Ubuntu 26.04]
 - PHP framework: [e.g. WordPress, Laravel, PDO]
 
 **Screenshots**

@@ -1,302 +1,493 @@
 import { SQLCall } from "../phpAst";
 import { AntiPattern, RuleChecker } from "./ruleTypes";
+import {
+  LARGE_OFFSET_THRESHOLD, SPRINTF_RE, SqlBlock, SqlView, allBlocks, blockAliases, columnRefs, findClause, forEachOwned,
+  hasClause, identName, isWord, limitInfo, maxOffset, orderByRandomCalls, replaceableUnions, selectList, sqlView,
+  starUsage, statementBlocks, stringContent, tableRefs,
+} from "./ruleSql";
+import { callContext, calledName, maskPhp, resultUsage } from "./rulePhp";
 
 export class PerformanceRuleChecker implements RuleChecker {
   category = "performance" as const;
 
-  private static readonly SELECT_STAR_RE = /SELECT\s+\*/i;
-  private static readonly ORDER_BY_RAND_RE = /ORDER\s+BY\s+RAND\s*\(\)/i;
-  private static readonly LEADING_WILDCARD_RE = /LIKE\s+['"]%/i;
-  private static readonly LARGE_OFFSET_RE = /OFFSET\s+(\d+)/i;
-  private static readonly UNION_WITHOUT_ALL_RE = /\bUNION\b(?!\s+ALL)/i;
-  private static readonly COUNT_EXISTS_RE = /SELECT\s+COUNT\s*\(\s*\*?\s*\)/i;
-  private static readonly OLD_STYLE_JOIN_RE = /\bFROM\s+\w+(?:\s+(?:AS\s+)?\w+)?\s*,\s*\w+/i;
-  private static readonly OR_RE = /\sOR\s/gi;
-  // Correlated subquery: a subquery that references a table alias from the outer query
-  private static readonly SUBQUERY_RE = /\(\s*SELECT\b/i;
-  private static readonly NOW_RE = /\b(NOW\s*\(\)|CURRENT_TIMESTAMP)\b/i;
-  private static readonly RAND_RE = /\bRAND\s*\(\)/i;
-
-  // Functions applied to columns in WHERE clause - matches "WHERE ... FUNC(col" or "AND FUNC(col"
-  // Excludes aggregate functions (COUNT, SUM, AVG, MIN, MAX) which are used in HAVING, not WHERE on columns
-  private static readonly FUNCTION_ON_COL_NAMES = [
+  // Functions that hide a column from its index when they wrap it in a predicate.
+  private static readonly FUNCTION_ON_COL_NAMES = new Set([
     "DATE", "YEAR", "MONTH", "DAY", "HOUR", "MINUTE", "SECOND",
     "LOWER", "UPPER", "SUBSTRING", "SUBSTR", "TRIM", "LTRIM", "RTRIM",
     "CAST", "CONVERT", "COALESCE", "IFNULL", "ISNULL", "NVL",
     "LENGTH", "CHAR_LENGTH", "CONCAT",
-  ];
-  private static readonly FUNCTION_ON_COL_RE = new RegExp(
-    `\\b(WHERE|AND|OR)\\s+(?:[\\w.]+\\s*(?:=|<|>|!=|<>|<=|>=|LIKE|IN)\\s+.*?)?\\b(${PerformanceRuleChecker.FUNCTION_ON_COL_NAMES.join("|")})\\s*\\(\\s*[a-zA-Z_]`,
-    "i"
-  );
+  ]);
 
-  // Cartesian: FROM with multiple tables and no JOIN or WHERE linking them
-  private static readonly MULTI_TABLE_FROM_RE = /\bFROM\s+\w+(?:\s+(?:AS\s+)?\w+)?\s*,\s*\w+/i;
-  private static readonly JOIN_RE = /\bJOIN\b/i;
+  private static readonly TIME_FUNCTIONS = new Set(["NOW", "SYSDATE", "CURDATE", "CURTIME", "UNIX_TIMESTAMP"]);
+  private static readonly TIME_KEYWORDS = new Set(["CURRENT_TIMESTAMP", "CURRENT_DATE", "CURRENT_TIME", "LOCALTIME", "LOCALTIMESTAMP"]);
 
   check(sqlCall: SQLCall): AntiPattern[] {
+    const view = sqlView(sqlCall.sql);
+    const blocks = allBlocks(view);
     const patterns: AntiPattern[] = [];
 
-    patterns.push(...this.checkSelectStar(sqlCall));
-    patterns.push(...this.checkOrderByRand(sqlCall));
-    patterns.push(...this.checkLeadingWildcard(sqlCall));
-    patterns.push(...this.checkFunctionOnColumn(sqlCall));
-    patterns.push(...this.checkLargeOffset(sqlCall));
-    patterns.push(...this.checkNPlusOne(sqlCall));
-    patterns.push(...this.checkCartesianJoin(sqlCall));
-    patterns.push(...this.checkUnionVsUnionAll(sqlCall));
-    patterns.push(...this.checkCountForExists(sqlCall));
-    patterns.push(...this.checkOldStyleJoin(sqlCall));
-    patterns.push(...this.checkOrExplosion(sqlCall));
-    patterns.push(...this.checkCorrelatedSubquery(sqlCall));
+    patterns.push(...this.checkSelectStar(sqlCall, view));
+    patterns.push(...this.checkOrderByRand(sqlCall, view));
+    patterns.push(...this.checkLeadingWildcard(sqlCall, view));
+    patterns.push(...this.checkFunctionOnColumn(sqlCall, view, blocks));
+    patterns.push(...this.checkLargeOffset(sqlCall, view));
+    patterns.push(...this.checkNPlusOne(sqlCall, view));
+    patterns.push(...this.checkCommaJoins(sqlCall, view, blocks));
+    patterns.push(...this.checkUnionVsUnionAll(sqlCall, view));
+    patterns.push(...this.checkCountForExists(sqlCall, view));
+    patterns.push(...this.checkOrExplosion(sqlCall, view));
+    patterns.push(...this.checkCorrelatedSubquery(sqlCall, view));
 
-    // ezSQL cache bypass
+    // Results that the ezSQL cache keeps for too long
     if (sqlCall.framework === "ezsql") {
-      patterns.push(...this.checkEzSQLCacheBypass(sqlCall));
+      patterns.push(...this.checkEzSQLCacheBypass(sqlCall, view));
     }
 
     return patterns;
   }
 
-  private checkSelectStar(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.SELECT_STAR_RE.test(sqlCall.sql)) { return []; }
+  private base(sqlCall: SQLCall): Pick<AntiPattern, "category" | "line" | "column"> {
+    return { category: "performance", line: sqlCall.line, column: sqlCall.column };
+  }
+
+  /**
+   * SELECT * in the outer query. A star that only appears inside subqueries is
+   * reported by SUGGEST_EXPLICIT_COLUMNS instead (never both for one query).
+   */
+  private checkSelectStar(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const usage = starUsage(view);
+    if (!usage.outer) { return []; }
     return [{
       type: "SELECT_STAR",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "warning",
       message: "Avoid SELECT * in production code. Specify column names explicitly for better performance and clarity.",
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: "Replace * with specific column names",
+      suggestion: usage.inner
+        ? "Replace * with specific column names (in the outer query and in its subqueries)"
+        : "Replace * with specific column names",
     }];
   }
 
-  private checkOrderByRand(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.ORDER_BY_RAND_RE.test(sqlCall.sql)) { return []; }
+  private checkOrderByRand(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const calls = orderByRandomCalls(view);
+    if (calls.length === 0) { return []; }
+    const fn = view.tokens[calls[0]].upper;
+    const ezsql = sqlCall.framework === "ezsql";
     return [{
       type: "ORDER_BY_RAND",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "warning",
-      message: "ORDER BY RAND() forces a full table scan and sort. Very slow on large tables.",
-      line: sqlCall.line,
-      column: sqlCall.column,
+      message: `ORDER BY ${fn}() forces a full table scan and sort. Very slow on large tables.`
+        + (ezsql ? " With the ezSQL query cache on, the same rows come back until the cache expires." : ""),
       suggestion: "Use application-level randomization or a random ID approach",
     }];
   }
 
-  private checkLeadingWildcard(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.LEADING_WILDCARD_RE.test(sqlCall.sql)) { return []; }
-    return [{
-      type: "LEADING_WILDCARD",
-      category: "performance",
-      severity: "warning",
-      message: "LIKE pattern with leading wildcard (%) prevents index usage. Causes full table scan.",
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: "Consider full-text search or reverse index for prefix-independent searches",
-    }];
+  private checkLeadingWildcard(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const { tokens } = view;
+    for (let i = 0; i < tokens.length; i++) {
+      if (!isWord(tokens[i], "LIKE", "ILIKE")) {
+        continue;
+      }
+      let next = i + 1;
+      if (isWord(tokens[next], "BINARY")) {
+        next++;
+      }
+      const t = tokens[next];
+      if (!t) {
+        continue;
+      }
+      let pattern = "";
+      if (t.kind === "string") {
+        pattern = stringContent(t);
+      } else if (isWord(t, "CONCAT") && tokens[next + 1]?.kind === "open" && tokens[next + 2]?.kind === "string") {
+        pattern = stringContent(tokens[next + 2]);
+      }
+      // In prepare() / sprintf() formats a leading "%s" is where the value goes, not a wildcard.
+      const isFormat = sqlCall.usesSprintfInterpolation || sqlCall.method === "prepare";
+      if (!pattern.startsWith("%") || (isFormat && SPRINTF_RE.test(pattern))) {
+        continue;
+      }
+      return [{
+        type: "LEADING_WILDCARD",
+        ...this.base(sqlCall),
+        severity: "warning",
+        message: "LIKE pattern with leading wildcard (%) prevents index usage. Causes full table scan.",
+        suggestion: "Consider full-text search or reverse index for prefix-independent searches",
+      }];
+    }
+    return [];
   }
 
-  private checkFunctionOnColumn(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.FUNCTION_ON_COL_RE.test(sqlCall.sql)) { return []; }
-
-    const match = sqlCall.sql.match(PerformanceRuleChecker.FUNCTION_ON_COL_RE);
-    const funcName = match ? match[2].toUpperCase() : "FUNCTION";
-
-    return [{
-      type: "FUNCTION_ON_COLUMN",
-      category: "performance",
-      severity: "warning",
-      message: `${funcName}() applied to a column in WHERE clause prevents index usage.`,
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: `Restructure the query to avoid applying ${funcName}() on the column. Use range conditions instead`,
-    }];
+  /** WHERE and JOIN ... ON predicate ranges of all blocks. */
+  private predicateRanges(view: SqlView, blocks: SqlBlock[]): Array<[number, number]> {
+    const ranges: Array<[number, number]> = [];
+    for (const block of blocks) {
+      const where = findClause(block, "WHERE");
+      if (where) {
+        ranges.push([where.start, where.end]);
+      }
+      for (const name of ["FROM", "UPDATE"]) {
+        const clause = findClause(block, name);
+        if (clause) {
+          for (const range of tableRefs(view, clause.start, clause.end).onRanges) {
+            ranges.push(range);
+          }
+        }
+      }
+    }
+    return ranges;
   }
 
-  private checkLargeOffset(sqlCall: SQLCall): AntiPattern[] {
-    const match = sqlCall.sql.match(PerformanceRuleChecker.LARGE_OFFSET_RE);
-    if (!match) { return []; }
+  private checkFunctionOnColumn(sqlCall: SQLCall, view: SqlView, blocks: SqlBlock[]): AntiPattern[] {
+    const { tokens } = view;
+    for (const [s, e] of this.predicateRanges(view, blocks)) {
+      // Column references of the range, sorted by position; a function call wraps a
+      // column when one of them starts inside its argument list.
+      const refStarts = columnRefs(view, s, e).map(r => r.first);
+      if (refStarts.length === 0) {
+        continue;
+      }
+      let funcName: string | null = null;
+      forEachOwned(view, s, e, (i) => {
+        if (funcName) {
+          return;
+        }
+        const t = tokens[i];
+        const open = tokens[i + 1];
+        if (t.kind !== "word" || !PerformanceRuleChecker.FUNCTION_ON_COL_NAMES.has(t.upper) || !open || open.kind !== "open") {
+          return;
+        }
+        if (this.containsAny(refStarts, i + 2, open.match)) {
+          funcName = t.upper;
+        }
+      });
+      if (funcName) {
+        return [{
+          type: "FUNCTION_ON_COLUMN",
+          ...this.base(sqlCall),
+          severity: "warning",
+          message: `${funcName}() applied to a column in a WHERE/JOIN condition prevents index usage.`,
+          suggestion: `Restructure the query to avoid applying ${funcName}() on the column. Use range conditions instead`,
+        }];
+      }
+    }
+    return [];
+  }
 
-    const offset = parseInt(match[1], 10);
-    if (offset < 1000) { return []; }
+  /** Is there a value v in sorted `values` with start <= v < end? */
+  private containsAny(values: number[], start: number, end: number): boolean {
+    let lo = 0;
+    let hi = values.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >> 1;
+      if (values[mid] < start) {
+        lo = mid + 1;
+      } else {
+        hi = mid;
+      }
+    }
+    return lo < values.length && values[lo] < end;
+  }
+
+  /**
+   * OFFSET >= LARGE_OFFSET_THRESHOLD (OFFSET n, or MySQL LIMIT n, m). Smaller
+   * offsets from KEYSET_HINT_THRESHOLD get SUGGEST_KEYSET_PAGINATION instead.
+   */
+  private checkLargeOffset(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const offset = maxOffset(view);
+    if (offset < LARGE_OFFSET_THRESHOLD) { return []; }
 
     return [{
       type: "LARGE_OFFSET",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "warning",
       message: `Large OFFSET (${offset}) forces the database to scan and discard rows. Degrades with table size.`,
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: "Use keyset pagination: WHERE id > :last_seen_id ORDER BY id LIMIT n",
+      suggestion: "Use keyset pagination: WHERE id > :last_seen_id ORDER BY id LIMIT n (constant cost for every page)",
     }];
   }
 
-  private checkNPlusOne(sqlCall: SQLCall): AntiPattern[] {
+  private checkNPlusOne(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
     if (!sqlCall.enclosingLoop) { return []; }
+    if (this.isForeachSource(sqlCall) || this.isChunkedWrite(sqlCall, view)) { return []; }
     return [{
       type: "N_PLUS_ONE",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "warning",
       message: `SQL query inside a ${sqlCall.loopType || "loop"}. This is an N+1 query pattern causing excessive database round-trips.`,
-      line: sqlCall.line,
-      column: sqlCall.column,
       suggestion: "Batch the query: fetch all needed data in one query before the loop, or use JOINs",
     }];
   }
 
-  private checkCartesianJoin(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.MULTI_TABLE_FROM_RE.test(sqlCall.sql)) { return []; }
-    if (PerformanceRuleChecker.JOIN_RE.test(sqlCall.sql)) { return []; }
-
-    // Has multiple tables in FROM with commas and no explicit JOIN
-    // Check if WHERE clause links them (old-style join)
-    const hasWhere = /\bWHERE\b/i.test(sqlCall.sql);
-    if (hasWhere) { return []; } // Old-style join handled by OLD_STYLE_JOIN rule
-
-    return [{
-      type: "CARTESIAN_JOIN",
-      category: "performance",
-      severity: "warning",
-      message: "Multiple tables in FROM without JOIN condition creates a Cartesian product (every row x every row).",
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: "Add a JOIN condition or use explicit JOIN syntax",
-    }];
+  /**
+   * do { DELETE ... LIMIT 1000 } while (...): the loop splits one big write into
+   * small ones, so the round-trips are the point.
+   */
+  private isChunkedWrite(sqlCall: SQLCall, view: SqlView): boolean {
+    const block = statementBlocks(view)[0];
+    if (sqlCall.loopType !== "do" || !block || (block.verb !== "DELETE" && block.verb !== "UPDATE")) {
+      return false;
+    }
+    const limit = limitInfo(view, block);
+    return !!limit && limit.count !== 1;
   }
 
-  private checkUnionVsUnionAll(sqlCall: SQLCall): AntiPattern[] {
-    // Negative lookahead already excludes UNION ALL, no need for second check
-    if (!PerformanceRuleChecker.UNION_WITHOUT_ALL_RE.test(sqlCall.sql)) { return []; }
+  /**
+   * foreach ($pdo->query("...") as $row): the query is the loop's source and runs
+   * once. Recognised only when the call sits in the foreach header and no outer
+   * loop is visible above it.
+   */
+  private isForeachSource(sqlCall: SQLCall): boolean {
+    if (sqlCall.loopType !== "foreach" || !sqlCall.method) {
+      return false;
+    }
+    const ctx = callContext(sqlCall);
+    if (!ctx.line) {
+      return false;
+    }
+    const line = maskPhp(ctx.line, false);
+    const bare = maskPhp(ctx.line, true);
+    const head = /\bforeach\s*\(/i.exec(bare);
+    if (!head) {
+      return false;
+    }
+    const asRe = /\bas\b/gi;
+    asRe.lastIndex = head.index + head[0].length;
+    const asMatch = asRe.exec(bare);
+    if (!asMatch) {
+      return false;
+    }
+    const iterable = line.slice(head.index + head[0].length, asMatch.index);
+    const method = calledName(sqlCall);
+    const callRe = new RegExp(`(?:->|::|\\b)${method}\\s*\\(`, "g");
+    if (!new RegExp(`(?:->|::|\\b)${method}\\s*\\(`).test(iterable)) {
+      return false;
+    }
+    const callsOnLine = (bare.match(callRe) || []).length;
+    const snippet = sqlCall.sql.trim().slice(0, 16);
+    if (callsOnLine > 1 && !(snippet && iterable.includes(snippet))) {
+      return false;
+    }
+    return !/\b(?:foreach|for|while)\s*\(|\bdo\s*\{/i.test(maskPhp(ctx.before, true));
+  }
+
+  /** CARTESIAN_JOIN (comma join without WHERE) and OLD_STYLE_JOIN (comma join with WHERE). */
+  private checkCommaJoins(sqlCall: SQLCall, view: SqlView, blocks: SqlBlock[]): AntiPattern[] {
+    for (const block of blocks) {
+      const from = findClause(block, "FROM");
+      if (!from) {
+        continue;
+      }
+      const refs = tableRefs(view, from.start, from.end);
+      if (refs.commaJoins === 0) {
+        continue;
+      }
+      if (!hasClause(block, "WHERE")) {
+        return [{
+          type: "CARTESIAN_JOIN",
+          ...this.base(sqlCall),
+          severity: "warning",
+          message: "Multiple tables in FROM without JOIN condition creates a Cartesian product (every row x every row).",
+          suggestion: "Add a JOIN condition or use explicit JOIN syntax",
+        }];
+      }
+      return [{
+        type: "OLD_STYLE_JOIN",
+        ...this.base(sqlCall),
+        severity: "info",
+        message: "Old-style comma join syntax (FROM a, b WHERE ...). Harder to read and maintain.",
+        suggestion: "Use explicit JOIN syntax: FROM a INNER JOIN b ON a.id = b.a_id",
+      }];
+    }
+    return [];
+  }
+
+  private checkUnionVsUnionAll(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    if (replaceableUnions(view).length === 0) { return []; }
     return [{
       type: "UNION_VS_UNION_ALL",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "info",
       message: "UNION removes duplicates (expensive sort). If duplicates are impossible or acceptable, use UNION ALL.",
-      line: sqlCall.line,
-      column: sqlCall.column,
       suggestion: "Replace UNION with UNION ALL if duplicate removal is not needed",
     }];
   }
 
-  private checkCountForExists(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.COUNT_EXISTS_RE.test(sqlCall.sql)) { return []; }
+  private checkCountForExists(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const { tokens } = view;
+    const countOnly = statementBlocks(view).some(block => {
+      if (block.verb !== "SELECT" || hasClause(block, "GROUP BY")) {
+        return false;
+      }
+      const list = selectList(view, block);
+      const item = list && list.items.length === 1 ? list.items[0] : null;
+      if (!item || !isWord(tokens[item.start], "COUNT") || tokens[item.start + 1]?.kind !== "open") {
+        return false;
+      }
+      const close = tokens[item.start + 1].match;
+      const inner = close - (item.start + 2);
+      const arg = tokens[item.start + 2];
+      return close === item.exprEnd - 1
+        && (inner === 0 || (inner === 1 && ((arg.kind === "op" && arg.text === "*") || (arg.kind === "number" && arg.text === "1"))));
+    });
+    if (!countOnly) { return []; }
 
-    // Check if it's being used for existence check (context clue: > 0, == 0, etc.)
-    const ctx = sqlCall.surroundingCode || "";
-    if (!(/>\s*0|==\s*0|!=\s*0|===\s*0|!==\s*0/).test(ctx)) { return []; }
+    // Existence check: the PHP code compares this query's result with 0 / 1.
+    if (!resultUsage(sqlCall).comparedWithZeroOrOne) { return []; }
 
     return [{
       type: "COUNT_FOR_EXISTS",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "info",
       message: "Using COUNT(*) for existence check is slower than EXISTS. COUNT scans all matching rows.",
-      line: sqlCall.line,
-      column: sqlCall.column,
       suggestion: "Use SELECT EXISTS(SELECT 1 FROM ... WHERE ...) or LIMIT 1 instead",
     }];
   }
 
-  private checkOldStyleJoin(sqlCall: SQLCall): AntiPattern[] {
-    if (!PerformanceRuleChecker.OLD_STYLE_JOIN_RE.test(sqlCall.sql)) { return []; }
-    if (PerformanceRuleChecker.JOIN_RE.test(sqlCall.sql)) { return []; }
-
-    // Only flag if there IS a WHERE clause linking them (otherwise it's CARTESIAN_JOIN)
-    if (!/\bWHERE\b/i.test(sqlCall.sql)) { return []; }
-
-    return [{
-      type: "OLD_STYLE_JOIN",
-      category: "performance",
-      severity: "info",
-      message: "Old-style comma join syntax (FROM a, b WHERE ...). Harder to read and maintain.",
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: "Use explicit JOIN syntax: FROM a INNER JOIN b ON a.id = b.a_id",
-    }];
-  }
-
-  private checkOrExplosion(sqlCall: SQLCall): AntiPattern[] {
-    const matches = sqlCall.sql.match(PerformanceRuleChecker.OR_RE);
-    if (!matches || matches.length < 3) { return []; }
+  private checkOrExplosion(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const { tokens } = view;
+    let count = 0;
+    for (let i = 0; i < tokens.length; i++) {
+      // INSERT OR IGNORE / CREATE OR REPLACE are not boolean ORs.
+      if (isWord(tokens[i], "OR") && !isWord(tokens[i + 1], "REPLACE", "IGNORE", "ABORT", "FAIL", "ROLLBACK")) {
+        count++;
+      }
+    }
+    if (count < 3) { return []; }
     return [{
       type: "OR_EXPLOSION",
-      category: "performance",
+      ...this.base(sqlCall),
       severity: "warning",
-      message: `Too many OR clauses (${matches.length}). Can cause poor query plans and full table scans.`,
-      line: sqlCall.line,
-      column: sqlCall.column,
+      message: `Too many OR clauses (${count}). Can cause poor query plans and full table scans.`,
       suggestion: "Use IN clause or UNION instead of multiple OR conditions",
     }];
   }
 
-  private checkCorrelatedSubquery(sqlCall: SQLCall): AntiPattern[] {
-    // Skip expensive check on very long SQL
-    if (sqlCall.sql.length > 5000) { return []; }
-    if (!PerformanceRuleChecker.SUBQUERY_RE.test(sqlCall.sql)) { return []; }
+  /**
+   * A subquery that references a table / alias defined only in an enclosing
+   * query ("o.user_id = u.id" where u belongs to the outer FROM).
+   */
+  private checkCorrelatedSubquery(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const { tokens, scopes } = view;
+    const aliasCache = new Map<number, Set<string>>();
+    const aliasesOf = (id: number): Set<string> => {
+      let names = aliasCache.get(id);
+      if (!names) {
+        names = new Set();
+        for (const block of scopes[id].blocks) {
+          for (const n of blockAliases(view, block)) {
+            names.add(n);
+          }
+        }
+        aliasCache.set(id, names);
+      }
+      return names;
+    };
 
-    // Normalize whitespace for easier matching
-    const normalized = sqlCall.sql.replace(/\s+/g, " ");
+    let severity: "warning" | "info" | null = null;
+    for (const scope of scopes) {
+      // A LATERAL subquery reads the outer row by design.
+      if (scope.kind !== "subquery" || severity === "warning" || isWord(scope.prev ?? undefined, "LATERAL")) {
+        continue;
+      }
+      const local = aliasesOf(scope.id);
+      const tableNameTokens = new Set<number>();
+      for (const block of scope.blocks) {
+        const from = findClause(block, "FROM");
+        if (from) {
+          for (const i of tableRefs(view, from.start, from.end).nameTokens) {
+            tableNameTokens.add(i);
+          }
+        }
+      }
 
-    // Extract outer table aliases from FROM clause (before subquery)
-    const outerAliases: string[] = [];
-    const fromMatch = normalized.match(/\bFROM\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?/i);
-    if (fromMatch) {
-      outerAliases.push(fromMatch[2] || fromMatch[1]);
-      if (fromMatch[1]) { outerAliases.push(fromMatch[1]); }
+      let correlated = false;
+      for (let i = scope.start; i < scope.end && !correlated; i++) {
+        const t = tokens[i];
+        if (t.kind === "open" && view.subqueryAt[i] !== -1) {
+          i = Math.min(t.match, scope.end);
+          continue;
+        }
+        if (t.kind !== "dot") {
+          continue;
+        }
+        const q = tokens[i - 1];
+        const col = tokens[i + 1];
+        if (!q || !col || tableNameTokens.has(i - 1) || tableNameTokens.has(i + 1)) {
+          continue;
+        }
+        if ((q.kind !== "word" && q.kind !== "ident") || (col.kind !== "word" && col.kind !== "ident")) {
+          continue;
+        }
+        const after = tokens[i + 2];
+        if (after && (after.kind === "dot" || after.kind === "open")) {
+          continue;
+        }
+        const qualifier = identName(q);
+        if (local.has(qualifier)) {
+          continue;
+        }
+        for (let p = scope.parent, hops = 0; p !== -1 && hops < 32; p = scopes[p].parent, hops++) {
+          if (aliasesOf(p).has(qualifier)) {
+            correlated = true;
+            break;
+          }
+        }
+      }
+      if (correlated) {
+        // EXISTS / IN subqueries are usually executed as semi-joins by modern optimizers.
+        severity = isWord(scope.prev ?? undefined, "EXISTS", "IN") ? (severity ?? "info") : "warning";
+      }
     }
-    // Also check JOIN aliases
-    const joinMatches = normalized.matchAll(/\bJOIN\s+(\w+)(?:\s+(?:AS\s+)?(\w+))?/gi);
-    for (const jm of joinMatches) {
-      outerAliases.push(jm[2] || jm[1]);
-      if (jm[1]) { outerAliases.push(jm[1]); }
-    }
-
-    if (outerAliases.length === 0) { return []; }
-
-    // Check if subquery references any outer alias: (SELECT ... outer_alias.column ...)
-    const outerPattern = new RegExp(
-      `\\(\\s*SELECT\\b[\\s\\S]*?\\b(${outerAliases.join("|")})\\.\\w+`, "i"
-    );
-    if (!outerPattern.test(normalized)) { return []; }
+    if (!severity) { return []; }
 
     return [{
       type: "CORRELATED_SUBQUERY",
-      category: "performance",
-      severity: "warning",
-      message: "Correlated subquery detected. Executes once per row of the outer query.",
-      line: sqlCall.line,
-      column: sqlCall.column,
-      suggestion: "Rewrite as a JOIN or use a derived table for better performance",
+      ...this.base(sqlCall),
+      severity,
+      message: severity === "warning"
+        ? "Correlated subquery detected. Executes once per row of the outer query."
+        : "Correlated EXISTS/IN subquery detected. Usually optimized as a semi-join, but may run once per outer row on older databases.",
+      suggestion: "Rewrite as a JOIN or use a derived table for better performance (check EXPLAIN)",
     }];
   }
 
-  private checkEzSQLCacheBypass(sqlCall: SQLCall): AntiPattern[] {
-    const patterns: AntiPattern[] = [];
-
-    if (PerformanceRuleChecker.RAND_RE.test(sqlCall.sql)) {
-      patterns.push({
-        type: "EZSQL_CACHE_BYPASS",
-        category: "performance",
-        severity: "warning",
-        message: "RAND() in query bypasses ezSQL cache optimization",
-        line: sqlCall.line,
-        column: sqlCall.column,
-        suggestion: "Consider application-level randomization",
-      });
+  /**
+   * The ezSQL cache finds rows by the text of the query, so it keeps the result
+   * of RAND() and NOW(). RAND() used as ORDER BY RAND() is already reported by
+   * ORDER_BY_RAND (with a cache note).
+   */
+  private checkEzSQLCacheBypass(sqlCall: SQLCall, view: SqlView): AntiPattern[] {
+    const { tokens } = view;
+    const orderByRandom = new Set(orderByRandomCalls(view));
+    let rand: string | null = null;
+    let time: string | null = null;
+    for (let i = 0; i < tokens.length; i++) {
+      const t = tokens[i];
+      if (t.kind !== "word") {
+        continue;
+      }
+      const call = tokens[i + 1]?.kind === "open";
+      if (call && (t.upper === "RAND" || t.upper === "RANDOM") && !orderByRandom.has(i)) {
+        rand = rand ?? `${t.upper}()`;
+      } else if (call && PerformanceRuleChecker.TIME_FUNCTIONS.has(t.upper)
+        && (t.upper !== "UNIX_TIMESTAMP" || tokens[i + 2]?.kind === "close")) {
+        time = time ?? `${t.upper}()`;
+      } else if (PerformanceRuleChecker.TIME_KEYWORDS.has(t.upper)) {
+        time = time ?? t.upper;
+      }
     }
+    if (!rand && !time) { return []; }
 
-    if (PerformanceRuleChecker.NOW_RE.test(sqlCall.sql)) {
-      patterns.push({
-        type: "EZSQL_CACHE_BYPASS",
-        category: "performance",
-        severity: "info",
-        message: "Time-based functions (NOW/CURRENT_TIMESTAMP) reduce ezSQL cache effectiveness",
-        line: sqlCall.line,
-        column: sqlCall.column,
-        suggestion: "Consider if real-time data is necessary for this query",
-      });
-    }
-
-    return patterns;
+    const causes = [rand, time].filter((c): c is string => !!c).join(" and ");
+    return [{
+      type: "EZSQL_CACHE_BYPASS",
+      ...this.base(sqlCall),
+      severity: rand ? "warning" : "info",
+      message: `With the ezSQL query cache on, the result of ${causes} is stored with the rows and repeated until the cache expires.`,
+      suggestion: rand
+        ? "Pick random values in PHP, or turn the cache off for this query ($db->cache_queries = false)"
+        : "Bind the time from PHP, rounded to what the page needs, or turn the cache off for this query ($db->cache_queries = false)",
+    }];
   }
 }

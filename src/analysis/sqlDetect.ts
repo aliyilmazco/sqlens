@@ -1,26 +1,74 @@
 import { PHPASTAnalyzer, SQLCall } from "./phpAst";
-import { TaintAnalyzer } from "./taint";
+import { buildTaintFlows, TaintFlow, toTaintSink } from "./taint";
+import { looksLikeSqlStatement } from "./coreSql";
 
 export interface SQLDetectionResult {
   queries: SQLCall[];
   totalQueries: number;
   riskyQueries: number;
   safeQueries: number;
+  /** User input reaching each query's SQL text (sink = the query at its line/column). */
+  taintFlows?: TaintFlow[];
 }
+
+/**
+ * Database API ids that `sqlens.frameworks` can switch off. Queries whose
+ * framework is "unknown" are always analyzed.
+ */
+export const CONFIGURABLE_FRAMEWORKS = [
+  "pdo",
+  "mysqli",
+  "wordpress",
+  "ezsql",
+  "laravel-db",
+  "doctrine",
+  "mysql",
+  "pgsql",
+  "sqlsrv",
+  "oci8",
+  "odbc",
+  "db2",
+] as const;
 
 export class SQLDetector {
   private phpAnalyzer = new PHPASTAnalyzer();
-  private taintAnalyzer = new TaintAnalyzer();
+  private enabledFrameworks: ReadonlySet<string> | null = null;
+
+  /** Restrict analysis to these framework ids (null = all). */
+  setEnabledFrameworks(frameworks: readonly string[] | null): void {
+    this.enabledFrameworks = frameworks ? new Set(frameworks.map((f) => String(f).trim().toLowerCase())) : null;
+  }
+
+  private isFrameworkEnabled(framework: string): boolean {
+    return (
+      this.enabledFrameworks === null ||
+      !(CONFIGURABLE_FRAMEWORKS as readonly string[]).includes(framework) ||
+      this.enabledFrameworks.has(framework)
+    );
+  }
 
   detectSQLInDocument(code: string): SQLDetectionResult {
-    const queries = this.phpAnalyzer.analyzePHPCode(code);
+    // One pass over the AST finds the queries and the data flow into each of
+    // them; taint facts are attached per call node, never matched by line.
+    const analysis = this.phpAnalyzer.analyze(code);
+    const queries = analysis.calls.filter((q) => this.isFrameworkEnabled(q.framework));
+    const places = queries.map(({ line, column, scope }) => ({ line, column, scope }))
+      .sort((a, b) => a.line - b.line || a.column - b.column);
+    const inStatement = new Map<number | undefined, number>();
+    for (const { statementLine } of queries) {
+      inStatement.set(statementLine, (inStatement.get(statementLine) ?? 0) + 1);
+    }
+    for (const query of queries) {
+      query.fileQueries = places;
+      if (inStatement.get(query.statementLine)! > 1) {
+        query.statementLine = undefined;
+      }
+    }
 
-    // Taint analysis: track variable flows from superglobals to SQL sinks
-    const taintFlows = this.taintAnalyzer.analyzeTaintFlow(code, queries);
-    for (const flow of taintFlows) {
-      const q = queries.find((query) => query.line === flow.sink.line);
-      if (q && q.isSafe) {
-        q.isSafe = false;
+    const taintFlows: TaintFlow[] = [];
+    for (const [query, parts] of analysis.taintedParts) {
+      if (this.isFrameworkEnabled(query.framework)) {
+        taintFlows.push(...buildTaintFlows(toTaintSink(query), parts));
       }
     }
 
@@ -32,121 +80,11 @@ export class SQLDetector {
       totalQueries: queries.length,
       riskyQueries,
       safeQueries,
+      taintFlows,
     };
   }
 
   isValidSQL(sql: string): boolean {
-    // Basic SQL validation
-    const trimmed = sql.trim().toLowerCase();
-    const sqlKeywords = [
-      "select",
-      "insert",
-      "update",
-      "delete",
-      "create",
-      "drop",
-      "alter",
-      "show",
-      "replace", "truncate", "explain", "describe",
-      "set", "use", "begin", "commit", "rollback", "savepoint",
-      "call", "execute", "with", "lock", "unlock",
-      "grant", "revoke", "rename", "start",
-    ];
-
-    return sqlKeywords.some((keyword) => trimmed.startsWith(keyword));
-  }
-
-  private static readonly SQL_TYPE_PREFIXES: Array<[string, string]> = [
-    ["select", "SELECT"],
-    ["insert", "INSERT"],
-    ["update", "UPDATE"],
-    ["delete", "DELETE"],
-    ["create", "CREATE"],
-    ["drop", "DROP"],
-    ["alter", "ALTER"],
-    ["show", "SHOW"],
-    ["replace", "REPLACE"],
-    ["truncate", "TRUNCATE"],
-    ["explain", "EXPLAIN"],
-    ["describe", "EXPLAIN"],
-    ["desc ", "EXPLAIN"],
-    ["set ", "SET"],
-    ["set@", "SET"],
-    ["use ", "USE"],
-    ["begin", "BEGIN"],
-    ["start transaction", "BEGIN"],
-    ["commit", "COMMIT"],
-    ["rollback", "ROLLBACK"],
-    ["savepoint", "ROLLBACK"],
-    ["call ", "CALL"],
-    ["execute", "EXECUTE"],
-    ["with ", "WITH"],
-    ["lock", "LOCK"],
-    ["unlock", "UNLOCK"],
-    ["grant", "GRANT"],
-    ["revoke", "REVOKE"],
-    ["rename", "RENAME"],
-  ];
-
-  extractSQLType(sql: string): string {
-    const trimmed = sql.trim().toLowerCase();
-
-    for (const [prefix, type] of SQLDetector.SQL_TYPE_PREFIXES) {
-      if (trimmed.startsWith(prefix)) {
-        return type;
-      }
-    }
-
-    return "UNKNOWN";
-  }
-
-  private static readonly TABLE_PATTERNS: RegExp[] = [
-    /FROM\s+(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-    /JOIN\s+(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-    /UPDATE\s+(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-    /INSERT\s+INTO\s+(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-    /DELETE\s+FROM\s+(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-    /REPLACE\s+INTO\s+(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-    /TRUNCATE\s+(?:TABLE\s+)?(?:`?\w+`?\.)?`?([a-zA-Z_][a-zA-Z0-9_]*)`?/gi,
-  ];
-
-  extractTables(sql: string): string[] {
-    const tables: string[] = [];
-
-    for (const pattern of SQLDetector.TABLE_PATTERNS) {
-      // Reset lastIndex since patterns have the 'g' flag
-      pattern.lastIndex = 0;
-      const matches = sql.match(pattern);
-      if (matches) {
-        for (const match of matches) {
-          const raw = match.split(/\s+/).pop()?.replace(/`/g, "") ?? "";
-          const table = raw.includes(".") ? raw.split(".").pop()! : raw;
-          if (table && !tables.includes(table)) {
-            tables.push(table);
-          }
-        }
-      }
-    }
-
-    return tables;
-  }
-
-  extractColumns(sql: string): string[] {
-    const columns: string[] = [];
-
-    // Extract SELECT columns
-    const selectMatch = sql.match(/SELECT\s+(.*?)\s+FROM/i);
-    if (selectMatch) {
-      const columnsPart = selectMatch[1];
-
-      if (columnsPart.trim() === "*") {
-        columns.push("*");
-      } else {
-        const columnList = columnsPart.split(",").map((col) => col.trim());
-        columns.push(...columnList);
-      }
-    }
-
-    return columns;
+    return looksLikeSqlStatement(sql);
   }
 }

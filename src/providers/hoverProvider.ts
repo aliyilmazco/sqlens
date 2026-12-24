@@ -1,79 +1,102 @@
 import * as vscode from "vscode";
 import { SQLCall } from "../analysis/phpAst";
 import { AnalysisCache } from "../analysis/analysisCache";
+import { listNames, summarizeSql } from "../analysis/sqlSummary";
+import { commandLinkTarget } from "../utils/commandLink";
+import { createSettingsSource } from "../utils/config";
+import { plainMarkdown } from "../utils/markdown";
+import { selectCodeLensActions, SqlensSettingsSource } from "../utils/settings";
+import { locateDocumentQueries, queryPosition } from "./queryRanges";
+import { injectionRisk } from "./queryStatus";
+import { pickQueryAtPosition } from "./sqlLocation";
+
+/** What the ezSQL methods that run SQL return. */
+const EZSQL_METHODS: Record<string, { summary: string; example: string }> = {
+  get_results: {
+    summary: "returns all rows as an array of objects.",
+    example: '$db->get_results("SELECT id, name FROM users")',
+  },
+  get_row: {
+    summary: "returns one row as an object, or null.",
+    example: '$db->get_row("SELECT id, name FROM users WHERE id = 1")',
+  },
+  get_var: {
+    summary: "returns the first column of the first row, or null.",
+    example: '$db->get_var("SELECT COUNT(*) FROM users")',
+  },
+  get_col: {
+    summary: "returns one column as an array.",
+    example: '$db->get_col("SELECT name FROM users")',
+  },
+  query: {
+    summary: "runs any statement and returns the number of rows, or false when it fails.",
+    example: '$db->query("DELETE FROM sessions WHERE expired = 1")',
+  },
+};
 
 export class HoverProvider implements vscode.HoverProvider {
-  constructor(private cache: AnalysisCache) {}
+  private static readonly links = {
+    preview: ["Preview Query", "sqlens.previewQuery"],
+    explain: ["Explain Plan", "sqlens.explainQuery"],
+  } as const;
+
+  /** Commands the hover's action links may run (see isTrusted below). */
+  static readonly hoverCommands = Object.values(HoverProvider.links).map(([, command]) => command);
+
+  constructor(
+    private cache: AnalysisCache,
+    private readonly settings: Pick<SqlensSettingsSource, "isEnabled"> = createSettingsSource()
+  ) {}
 
   async provideHover(
     document: vscode.TextDocument,
     position: vscode.Position,
     _token: vscode.CancellationToken
   ): Promise<vscode.Hover | undefined> {
-    const uri = document.uri.toString();
-    const code = document.getText();
-    const result = this.cache.getDetection(uri, document.version, code);
-
-    const sqlQuery = result.queries.find(
-      (query) => query.line - 1 === position.line
-    );
-
-    if (!sqlQuery) {
+    if (!this.settings.isEnabled()) {
       return undefined;
     }
 
-    const hover = this.createHoverInfo(sqlQuery, document);
+    // The query under the cursor: inside its SQL argument, or the nearest call
+    // starting at/before the cursor on that line (two queries on one line).
+    const located = pickQueryAtPosition(
+      locateDocumentQueries(this.cache, document),
+      position.line,
+      position.character
+    );
+    if (!located) {
+      return undefined;
+    }
+
+    const hover = this.createHoverInfo(located.query, document);
     return new vscode.Hover(hover);
   }
 
   private createHoverInfo(sqlQuery: SQLCall, document: vscode.TextDocument): vscode.MarkdownString {
     const markdown = new vscode.MarkdownString();
-    markdown.isTrusted = true;
+    // Only our own action links may run. Everything derived from the PHP/SQL
+    // source goes through plainMarkdown(), so it cannot inject links.
+    markdown.isTrusted = { enabledCommands: HoverProvider.hoverCommands };
 
-    const detector = this.cache.detector;
-
-    // SQL Query Summary
     markdown.appendMarkdown(`### SQL Query Analysis\n\n`);
-    markdown.appendMarkdown(
-      `**Type:** ${detector.extractSQLType(sqlQuery.sql)}\n\n`
-    );
-    markdown.appendMarkdown(`**Framework:** ${sqlQuery.framework}\n\n`);
-
-    // Tables involved
-    const tables = detector.extractTables(sqlQuery.sql);
+    const { type, tables, columns } = summarizeSql(sqlQuery.sql);
+    if (type) {
+      this.appendField(markdown, "Type", type);
+    }
+    this.appendField(markdown, "Framework", sqlQuery.framework);
     if (tables.length > 0) {
-      markdown.appendMarkdown(`**Tables:** ${tables.join(", ")}\n\n`);
+      this.appendField(markdown, "Tables", listNames(tables));
     }
-
-    // Columns involved
-    const columns = detector.extractColumns(sqlQuery.sql);
     if (columns.length > 0) {
-      markdown.appendMarkdown(`**Columns:** ${columns.join(", ")}\n\n`);
+      this.appendField(markdown, "Columns", listNames(columns));
     }
-
-    // Safety information
-    const safetyIcon = sqlQuery.isSafe ? "✅" : "⚠️";
-    const safetyText = sqlQuery.isSafe ? "Safe" : "Potentially risky";
-    markdown.appendMarkdown(`**Safety:** ${safetyIcon} ${safetyText}\n\n`);
-
-    // Parameter binding
-    const bindingIcon = sqlQuery.hasBinding ? "✅" : "❌";
-    const bindingText = sqlQuery.hasBinding
-      ? "Uses parameter binding"
-      : "No parameter binding";
-    markdown.appendMarkdown(
-      `**Prepared Statement:** ${bindingIcon} ${bindingText}\n\n`
-    );
-
-    // ezSQL specific information
-    if (sqlQuery.framework === "ezsql") {
-      markdown.appendMarkdown(this.getEzSQLSpecificInfo(sqlQuery));
-    }
+    this.appendField(markdown, "Injection risk", `${sqlQuery.isSafe ? "" : "⚠️ "}${injectionRisk(sqlQuery)}`);
+    this.appendField(markdown, "Parameter binding", sqlQuery.hasBinding ? "Yes" : "No");
 
     // Anti-patterns grouped by category
     const uri = document.uri.toString();
     const code = document.getText();
-    const antiPatterns = this.cache.getAntiPatterns(uri, document.version, code, sqlQuery);
+    const { shown: antiPatterns, ignored } = this.cache.getFindings(uri, document.version, code, sqlQuery);
     if (antiPatterns.length > 0) {
       markdown.appendMarkdown(`### Issues Found\n\n`);
 
@@ -97,112 +120,45 @@ export class HoverProvider implements vscode.HoverProvider {
         markdown.appendMarkdown(`**${label}:**\n\n`);
         for (const pattern of patterns) {
           const severityIcon = this.getSeverityIcon(pattern.severity);
-          markdown.appendMarkdown(
-            `${severityIcon} ${pattern.message}\n\n`
-          );
+          // The name is what ignore comments and sqlens.disabledRules take.
+          markdown.appendMarkdown(`${severityIcon} ${plainMarkdown(pattern.message)} \`${pattern.type}\`\n\n`);
           if (pattern.suggestion) {
-            markdown.appendMarkdown(`  *${pattern.suggestion}*\n\n`);
+            markdown.appendMarkdown(`  *${plainMarkdown(pattern.suggestion)}*\n\n`);
           }
         }
       }
     }
 
-    // Quick actions
-    markdown.appendMarkdown(`---\n\n`);
-    markdown.appendMarkdown(
-      `[Preview Query](command:sqlens.previewQuery?${encodeURIComponent(
-        JSON.stringify([sqlQuery.sql, document.uri.toString()])
-      )}) | `
-    );
-    markdown.appendMarkdown(
-      `[Explain Plan](command:sqlens.explainQuery?${encodeURIComponent(
-        JSON.stringify([sqlQuery.sql, document.uri.toString()])
-      )})`
-    );
+    if (ignored.length > 0) {
+      this.appendField(markdown, "Ignored by a comment", [...new Set(ignored.map((p) => p.type))].join(", "));
+    }
+
+    if (sqlQuery.framework === "ezsql") {
+      markdown.appendMarkdown(this.ezSqlHelp(sqlQuery.method));
+    }
+
+    const links = selectCodeLensActions({ enabled: true, actions: ["preview", "explain"] }, type).map((action) => {
+      const [title, command] = HoverProvider.links[action as "preview" | "explain"];
+      return `[${title}](${commandLinkTarget(command, [sqlQuery.sql, uri, queryPosition(sqlQuery)])})`;
+    });
+    if (links.length > 0) {
+      markdown.appendMarkdown(`---\n\n${links.join(" | ")}`);
+    }
 
     return markdown;
   }
 
-  private getEzSQLSpecificInfo(sqlQuery: SQLCall): string {
-    let info = `### ⚡ ezSQL Framework Information\n\n`;
+  private appendField(markdown: vscode.MarkdownString, label: string, value: string): void {
+    markdown.appendMarkdown(`**${label}:** ${plainMarkdown(value)}\n\n`);
+  }
 
-    // Method-specific information
-    switch (sqlQuery.method) {
-      case "get_results":
-        info += `**Method:** Returns multiple rows as an array of objects\n\n`;
-        info += `**Example:** \`$db->get_results("SELECT * FROM users")\`\n\n`;
-        info += `**Returns:** Array of stdClass objects\n\n`;
-        break;
-      case "get_row":
-        info += `**Method:** Returns a single row as an object\n\n`;
-        info += `**Example:** \`$db->get_row("SELECT * FROM users WHERE id=1")\`\n\n`;
-        info += `**Returns:** Single stdClass object or null\n\n`;
-        break;
-      case "get_var":
-        info += `**Method:** Returns a single variable (first column of first row)\n\n`;
-        info += `**Example:** \`$db->get_var("SELECT COUNT(*) FROM users")\`\n\n`;
-        info += `**Returns:** String/Number value or null\n\n`;
-        break;
-      case "get_col":
-        info += `**Method:** Returns values from a single column as an array\n\n`;
-        info += `**Example:** \`$db->get_col("SELECT name FROM users")\`\n\n`;
-        info += `**Returns:** Array of column values\n\n`;
-        break;
-      case "query":
-        info += `**Method:** Execute any SQL statement\n\n`;
-        info += `**Example:** \`$db->query("INSERT INTO users VALUES (1, 'John')")\`\n\n`;
-        info += `**Returns:** Result resource or boolean\n\n`;
-        break;
-      case "escape":
-        info += `**Method:** ✅ Escapes strings for safe SQL usage\n\n`;
-        info += `**Example:** \`$safe_input = $db->escape($user_input)\`\n\n`;
-        info += `**Security:** Prevents SQL injection\n\n`;
-        break;
-      case "insert":
-        info += `**Method:** Simplified INSERT operation\n\n`;
-        info += `**Example:** \`$db->insert('users', array('name' => 'John'))\`\n\n`;
-        break;
-      case "update":
-        info += `**Method:** Simplified UPDATE operation\n\n`;
-        info += `**Example:** \`$db->update('users', array('name' => 'Jane'), array('id' => 1))\`\n\n`;
-        break;
-      case "delete":
-        info += `**Method:** Simplified DELETE operation\n\n`;
-        info += `**Example:** \`$db->delete('users', array('id' => 1))\`\n\n`;
-        break;
-    }
-
-    // ezSQL features and tips
-    info += `**💡 ezSQL Features:**\n`;
-    info += `• Built-in query caching for performance\n`;
-    info += `• Automatic connection management\n`;
-    info += `• Cross-database compatibility\n`;
-    info += `• Built-in debugging tools\n\n`;
-
-    // Best practices
-    info += `**📋 Best Practices:**\n`;
-    info += `• Use \`$db->escape()\` for all user input\n`;
-    info += `• Check \`$db->last_error\` after operations\n`;
-    info += `• Use \`$db->show_errors()\` during development\n`;
-    info += `• Leverage query caching for repeated queries\n\n`;
-
-    // Performance tips
-    info += `**⚡ Performance Tips:**\n`;
-    info += `• Cache is disabled for queries with RAND(), NOW()\n`;
-    info += `• Use specific column names instead of SELECT *\n`;
-    info += `• Consider using get_var() for COUNT queries\n`;
-    info += `• Use get_col() for single column results\n\n`;
-
-    // Security recommendations
-    if (!sqlQuery.isSafe) {
-      info += `**🔒 Security Alert:**\n`;
-      info += `• This query appears to have security risks\n`;
-      info += `• Always escape user input: \`$db->escape($input)\`\n`;
-      info += `• Avoid direct variable interpolation in SQL\n`;
-      info += `• Consider parameterized queries when available\n\n`;
-    }
-
-    return info;
+  private ezSqlHelp(method: string): string {
+    const { summary, example } = EZSQL_METHODS[method.toLowerCase()] ?? {};
+    return `### ezSQL\n\n`
+      + (summary ? `\`${method}()\` ${summary}\n\n\`${example}\`\n\n` : "")
+      + "- Put every value from outside through `$db->escape()` and between quotes, or cast it to a number.\n"
+      + "- `$db->last_error` holds the error of the last query; `$db->show_errors()` prints it while you develop.\n"
+      + "- The query cache stores rows by the text of the query, so it also stores the result of `NOW()` and `RAND()`.\n\n";
   }
 
   private getSeverityIcon(severity: string): string {

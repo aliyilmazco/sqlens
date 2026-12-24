@@ -1,207 +1,200 @@
-import * as mysql from "mysql2/promise";
-import { ConfigManager } from "../utils/config";
+import type { ConnectionOptions } from "mysql2";
+import { Deadline, settleWithin } from "./deadline";
+import { ConnectTimeoutError, QueryTimeoutError } from "./errors";
+import { PlanRow } from "./explainPlan";
 import {
+  createMySqlConnection,
+  killQuery,
+  MySqlConnectionFactory,
+  MySqlConnectionLike,
+  MySqlSession,
+  readSession,
+} from "./mysqlClient";
+import { applyRowLimit, assertExplainable, assertPreviewable } from "./sqlGuard";
+import { LexicalMode, mysqlLexicalMode } from "./sqlLexer";
+import { buildMysqlTlsOptions } from "./tls";
+import {
+  CLIENT_GRACE_MS,
+  CONNECT_TIMEOUT_MS,
+  ConnectionSettings,
   DatabaseConnection,
-  SchemaInfo,
-  TableInfo,
-  ColumnInfo,
-  IndexInfo,
+  DISCONNECT_TIMEOUT_MS,
+  PreviewResult,
 } from "./types";
 
-export class MySQLConnection implements DatabaseConnection {
-  private connection?: mysql.Connection;
-  private config: ConfigManager;
+export { QueryTimeoutError } from "./errors";
 
-  constructor() {
-    this.config = new ConfigManager();
-  }
+export class MySQLConnection implements DatabaseConnection {
+  private connection?: MySqlConnectionLike;
+  private deadline?: Deadline;
+  /** Set while a user statement may be running on the server. */
+  private running?: MySqlSession;
+
+  constructor(
+    private readonly settings: ConnectionSettings,
+    private readonly createConnection: MySqlConnectionFactory = createMySqlConnection
+  ) {}
 
   async connect(): Promise<void> {
-    const dbConfig = this.config.getAll().schema;
-
-    const timeoutMs = this.config.get<number>("preview.timeoutMs") || 2000;
-    this.connection = await mysql.createConnection({
-      host: dbConfig.host,
-      port: dbConfig.port,
-      user: dbConfig.user,
-      password: dbConfig.password,
-      database: dbConfig.database,
-      connectTimeout: 2000,
-      // Per-query timeout to prevent long-running queries
-      ...(timeoutMs ? { timeout: timeoutMs } : {}),
-    });
+    const connection = this.createConnection(this.connectionOptions());
+    this.connection = connection;
+    this.deadline = new Deadline(
+      this.settings.timeoutMs + CLIENT_GRACE_MS,
+      () => this.giveUp(),
+      () => connection.receivedBytes()
+    );
+    try {
+      await this.deadline.run(connection.connect());
+    } catch (error) {
+      this.drop();
+      throw error instanceof QueryTimeoutError
+        ? new ConnectTimeoutError(this.settings.host, this.settings.port)
+        : error;
+    }
   }
 
   async disconnect(): Promise<void> {
-    if (this.connection) {
-      await this.connection.end();
-      this.connection = undefined;
+    const { connection } = this;
+    if (connection) {
+      await settleWithin(connection.end(), DISCONNECT_TIMEOUT_MS);
+    }
+    this.drop();
+  }
+
+  async executeQuery(sql: string, params: readonly unknown[] = []): Promise<PreviewResult> {
+    const { rowLimit } = this.settings;
+    const validate = (lexicalMode?: LexicalMode) =>
+      assertPreviewable(sql, "mysql", { boundParameters: params.length, lexicalMode });
+    validate();
+
+    return this.inRolledBackTransaction("READ ONLY", validate, async (connection, analysis) => {
+      // One row more than wanted tells whether there are more.
+      const text = applyRowLimit(analysis, rowLimit + 1);
+      const { columns, rows, dropped } = await connection.readRows(text, params, rowLimit + 1);
+      if (dropped) {
+        this.drop();
+      }
+      return { columns, rows: rows.slice(0, rowLimit), truncated: rows.length > rowLimit };
+    });
+  }
+
+  async explainQuery(sql: string, params: readonly unknown[] = []): Promise<PlanRow[]> {
+    const validate = (lexicalMode?: LexicalMode) =>
+      assertExplainable(sql, "mysql", this.settings.allowNonSelect, {
+        boundParameters: params.length,
+        lexicalMode,
+      });
+
+    // Plain EXPLAIN does not execute the statement. MySQL refuses to open tables
+    // for writing in a READ ONLY transaction, so EXPLAIN of a write statement
+    // (only with allowNonSelect) uses a normal transaction that is rolled back.
+    const mode = validate().kind === "select" ? "READ ONLY" : "READ WRITE";
+    return this.inRolledBackTransaction(mode, validate, async (connection, { normalized }) => {
+      // MySQL 8.3+ may default to explain_format=TREE (one text column); ask for
+      // the tabular format explicitly. MariaDB does not know FORMAT=TRADITIONAL.
+      try {
+        return await connection.execute(`EXPLAIN FORMAT=TRADITIONAL ${normalized}`, params);
+      } catch (error) {
+        if (!isParseError(error)) {
+          throw error;
+        }
+        return connection.execute(`EXPLAIN ${normalized}`, params);
+      }
+    });
+  }
+
+  /**
+   * Validates once more with the way this server reads string literals, sets a
+   * server-side execution limit and runs `work` inside a transaction that is
+   * always rolled back.
+   */
+  private async inRolledBackTransaction<A, T>(
+    mode: "READ ONLY" | "READ WRITE",
+    validate: (lexicalMode: LexicalMode) => A,
+    work: (connection: MySqlConnectionLike, analysis: A) => Promise<T>
+  ): Promise<T> {
+    const { connection, deadline } = this.requireConnection();
+    const session = await deadline.run(readSession(connection));
+    const analysis = validate(mysqlLexicalMode(session.sqlMode));
+
+    await deadline.run(this.setServerTimeout(connection));
+    await deadline.run(connection.query(`START TRANSACTION ${mode}`));
+    try {
+      this.running = session;
+      return await deadline.run(work(connection, analysis));
+    } finally {
+      this.running = undefined;
+      await this.rollBack(connection, deadline);
     }
   }
 
-  async executeQuery(sql: string, params?: any[]): Promise<any[]> {
-    if (!this.connection) {
-      throw new Error("Database connection not established");
+  /** Without an answer the connection is dropped, and the server rolls back by itself. */
+  private async rollBack(connection: MySqlConnectionLike, deadline: Deadline): Promise<void> {
+    if (this.connection !== connection) {
+      return;
     }
-
-    // Security: Only allow SELECT statements for preview
-    const trimmedSQL = sql.trim().toLowerCase();
-    if (!trimmedSQL.startsWith("select")) {
-      throw new Error("Only SELECT queries are allowed for preview");
+    try {
+      await deadline.run(connection.query("ROLLBACK"));
+    } catch {
+      this.drop();
     }
-
-    // Add LIMIT to prevent large result sets
-    const rowLimit = this.config.get<number>("preview.rowLimit") || 5;
-    const limitedSQL = this.addLimitToQuery(sql, rowLimit);
-
-    const [rows] = await this.connection.execute(limitedSQL, params);
-    return rows as any[];
   }
 
-  async explainQuery(sql: string, params?: any[]): Promise<any[]> {
-    if (!this.connection) {
-      throw new Error("Database connection not established");
+  /** MySQL 5.7.8+: MAX_EXECUTION_TIME (ms). MariaDB 10.1+: max_statement_time (s). */
+  private async setServerTimeout(connection: MySqlConnectionLike): Promise<void> {
+    const ms = Math.floor(this.settings.timeoutMs);
+    try {
+      await connection.query(`SET SESSION MAX_EXECUTION_TIME = ${ms}`);
+      return;
+    } catch {
+      // Not MySQL (or too old); try the MariaDB variable.
     }
-
-    const explainSQL = `EXPLAIN ${sql}`;
-    const [rows] = await this.connection.execute(explainSQL, params);
-    return rows as any[];
+    try {
+      await connection.query(`SET SESSION max_statement_time = ${(ms / 1000).toFixed(3)}`);
+    } catch {
+      // Neither variable exists; the client-side timeout still applies.
+    }
   }
 
-  async getSchema(): Promise<SchemaInfo> {
-    if (!this.connection) {
-      throw new Error("Database connection not established");
+  /** A limit was reached: drop the socket and stop what the server is still doing. */
+  private giveUp(): void {
+    const { running } = this;
+    this.drop();
+    if (running) {
+      void killQuery(() => this.createConnection(this.connectionOptions()), running);
     }
+  }
 
-    const dbConfig = this.config.getAll().schema;
-    const tables = await this.getTables(dbConfig.database);
-    const version = await this.getVersion();
+  private drop(): void {
+    this.deadline?.clear();
+    this.connection?.destroy();
+    this.connection = undefined;
+  }
 
+  private connectionOptions(): ConnectionOptions {
+    const { host, port, user, password, database } = this.settings;
+    const ssl = buildMysqlTlsOptions(this.settings);
     return {
-      tables,
-      version,
+      host,
+      port,
+      user,
+      password,
+      database,
+      connectTimeout: CONNECT_TIMEOUT_MS,
+      multipleStatements: false,
+      ...(ssl ? { ssl } : {}),
     };
   }
 
-  private async getTables(database: string): Promise<TableInfo[]> {
-    if (!this.connection) {
+  private requireConnection(): { connection: MySqlConnectionLike; deadline: Deadline } {
+    if (!this.connection || !this.deadline) {
       throw new Error("Database connection not established");
     }
-
-    const [rows] = await this.connection.execute(
-      "SELECT table_name FROM information_schema.tables WHERE table_schema = ?",
-      [database]
-    );
-
-    const tables: TableInfo[] = [];
-
-    for (const row of rows as any[]) {
-      const tableName = row.table_name;
-      const columns = await this.getTableColumns(database, tableName);
-      const indexes = await this.getTableIndexes(database, tableName);
-
-      tables.push({
-        name: tableName,
-        columns,
-        indexes,
-      });
-    }
-
-    return tables;
+    return { connection: this.connection, deadline: this.deadline };
   }
+}
 
-  private async getTableColumns(
-    database: string,
-    tableName: string
-  ): Promise<ColumnInfo[]> {
-    if (!this.connection) {
-      throw new Error("Database connection not established");
-    }
-
-    const [rows] = await this.connection.execute(
-      `
-      SELECT 
-        column_name,
-        data_type,
-        is_nullable,
-        column_key,
-        column_default
-      FROM information_schema.columns 
-      WHERE table_schema = ? AND table_name = ?
-      ORDER BY ordinal_position
-    `,
-      [database, tableName]
-    );
-
-    return (rows as any[]).map((row) => ({
-      name: row.column_name,
-      type: row.data_type,
-      nullable: row.is_nullable === "YES",
-      isPrimaryKey: row.column_key === "PRI",
-      defaultValue: row.column_default,
-    }));
-  }
-
-  private async getTableIndexes(
-    database: string,
-    tableName: string
-  ): Promise<IndexInfo[]> {
-    if (!this.connection) {
-      throw new Error("Database connection not established");
-    }
-
-    const [rows] = await this.connection.execute(
-      `
-      SELECT 
-        index_name,
-        column_name,
-        non_unique
-      FROM information_schema.statistics 
-      WHERE table_schema = ? AND table_name = ?
-      ORDER BY index_name, seq_in_index
-    `,
-      [database, tableName]
-    );
-
-    const indexMap = new Map<string, IndexInfo>();
-
-    for (const row of rows as any[]) {
-      const indexName = row.index_name;
-
-      if (!indexMap.has(indexName)) {
-        indexMap.set(indexName, {
-          name: indexName,
-          columns: [],
-          isUnique: row.non_unique === 0,
-          isPrimary: indexName === "PRIMARY",
-        });
-      }
-
-      indexMap.get(indexName)!.columns.push(row.column_name);
-    }
-
-    return Array.from(indexMap.values());
-  }
-
-  private async getVersion(): Promise<string> {
-    if (!this.connection) {
-      throw new Error("Database connection not established");
-    }
-
-    const [rows] = await this.connection.execute("SELECT VERSION() as version");
-    return (rows as any[])[0].version;
-  }
-
-  private addLimitToQuery(sql: string, limit: number): string {
-    // Simple LIMIT addition - in production, this would need more sophisticated SQL parsing
-    const trimmed = sql.trim();
-
-    // Check if LIMIT already exists
-    if (/\bLIMIT\s+\d+/i.test(trimmed)) {
-      return trimmed;
-    }
-
-    // Add LIMIT at the end
-    return `${trimmed} LIMIT ${limit}`;
-  }
+function isParseError(error: unknown): boolean {
+  const e = error as { errno?: number; code?: string } | undefined;
+  return e?.errno === 1064 || e?.code === "ER_PARSE_ERROR";
 }

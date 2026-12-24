@@ -1,6 +1,6 @@
 import * as assert from "assert";
 import { TaintAnalyzer } from "../analysis/taint";
-import { SQLCall } from "../analysis/phpAst";
+import { createDefaultSafetySignals, SQLCall } from "../analysis/phpAst";
 
 suite("TaintAnalyzer Test Suite", () => {
   let analyzer: TaintAnalyzer;
@@ -23,6 +23,7 @@ suite("TaintAnalyzer Test Suite", () => {
       loopType: null,
       surroundingCode: "",
       usesSprintfInterpolation: false,
+      safetySignals: createDefaultSafetySignals(),
       ...overrides,
     };
   }
@@ -61,7 +62,7 @@ $db->query("SELECT * FROM users WHERE name = '$name'");
     assert.strictEqual(flows[0].risk, "HIGH");
   });
 
-  test("assigns MEDIUM risk to $_COOKIE", () => {
+  test("assigns HIGH risk to $_COOKIE (client-controlled)", () => {
     const code = `<?php
 $token = $_COOKIE['session'];
 $db->query("SELECT * FROM sessions WHERE token = '$token'");
@@ -74,9 +75,8 @@ $db->query("SELECT * FROM sessions WHERE token = '$token'");
       }),
     ];
     const flows = analyzer.analyzeTaintFlow(code, sqlCalls);
-    if (flows.length > 0) {
-      assert.strictEqual(flows[0].risk, "MEDIUM");
-    }
+    assert.ok(flows.length > 0, "Should detect taint from $_COOKIE");
+    assert.strictEqual(flows[0].risk, "HIGH");
   });
 
   test("assigns LOW risk to $_SESSION", () => {
@@ -260,6 +260,38 @@ $db->query("SELECT * FROM users WHERE id = $id");
     );
   });
 
+  test("does not flag sanitized input with escapeString and prepareForDb", () => {
+    const code = `<?php
+$value = $cms->escapeString($cms->prepareForDb($_POST['value']));
+$db->query("SELECT * FROM translations WHERE value = '$value'");
+?>`;
+    const sqlCalls = [
+      makeSQLCall({
+        line: 3,
+        method: "query",
+        variables: ["$value"],
+      }),
+    ];
+    const flows = analyzer.analyzeTaintFlow(code, sqlCalls);
+    assert.strictEqual(flows.length, 0, "Should recognize legacy escaping helpers as sanitizers");
+  });
+
+  test("the result of an unknown method is not user input", () => {
+    const code = `<?php
+$value = $cms->prepareForDb($_POST['value']);
+$db->query("SELECT * FROM translations WHERE value = '$value'");
+?>`;
+    const sqlCalls = [
+      makeSQLCall({
+        line: 3,
+        method: "query",
+        variables: ["$value"],
+      }),
+    ];
+    const flows = analyzer.analyzeTaintFlow(code, sqlCalls);
+    assert.strictEqual(flows.length, 0, "What prepareForDb() returns is not known");
+  });
+
   test("tracks multi-step taint propagation", () => {
     const code = `<?php
 $a = $_GET['id'];
@@ -328,7 +360,7 @@ $db->query("SELECT * FROM items WHERE name = '$input'");
     assert.strictEqual(flows[0].risk, "HIGH");
   });
 
-  test("assigns MEDIUM risk to $_SERVER", () => {
+  test("assigns HIGH risk to client headers in $_SERVER", () => {
     const code = `<?php
 $host = $_SERVER['HTTP_HOST'];
 $db->query("SELECT * FROM sites WHERE host = '$host'");
@@ -341,8 +373,147 @@ $db->query("SELECT * FROM sites WHERE host = '$host'");
       }),
     ];
     const flows = analyzer.analyzeTaintFlow(code, sqlCalls);
-    if (flows.length > 0) {
-      assert.strictEqual(flows[0].risk, "MEDIUM");
-    }
+    assert.ok(flows.length > 0, "Should detect taint from $_SERVER['HTTP_HOST']");
+    assert.strictEqual(flows[0].risk, "HIGH");
+  });
+
+  test("assigns MEDIUM risk to server-defined $_SERVER keys", () => {
+    const code = `<?php
+$ip = $_SERVER['REMOTE_ADDR'];
+$db->query("SELECT * FROM sites WHERE ip = '$ip'");
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 3, variables: ["$ip"] })]);
+    assert.ok(flows.length > 0, "Should detect taint from $_SERVER['REMOTE_ADDR']");
+    assert.strictEqual(flows[0].risk, "MEDIUM");
+  });
+
+  // ---- Flow precision (review items 4, 5, 6, 10) ----
+
+  test("does not link a nearby superglobal to a constant query", () => {
+    const code = `<?php
+$name = $_GET['name'];
+echo "Hello " . $name;
+$rows = $db->query("SELECT * FROM posts ORDER BY id DESC");
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, variables: [] })]);
+    assert.strictEqual(flows.length, 0, "A constant query has no taint flow");
+  });
+
+  test("a comparison is not an assignment", () => {
+    const code = `<?php
+$mode = 'x';
+if ($mode == $_GET['m']) { }
+$db->query("SELECT * FROM t WHERE mode = '" . $mode . "'");
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, variables: ["$mode"] })]);
+    assert.strictEqual(flows.length, 0, "== must not taint $mode");
+  });
+
+  test("reassignment with a constant clears taint", () => {
+    const code = `<?php
+$id = $_GET['id'];
+$id = 5;
+$db->query("SELECT * FROM t WHERE id = " . $id);
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, variables: ["$id"] })]);
+    assert.strictEqual(flows.length, 0);
+  });
+
+  test("an unrelated sanitizer does not clear taint", () => {
+    const code = `<?php
+$value = $_POST['value'];
+$other = intval($_POST['page']);
+$db->query("SELECT * FROM t WHERE v = '" . $value . "'");
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, variables: ["$value"] })]);
+    assert.ok(flows.length > 0, "intval() on another variable must not sanitize $value");
+  });
+
+  test("a sanitizer mentioned in a comment does not clear taint", () => {
+    const code = `<?php
+$id = $_GET['id'];
+// TODO: use intval() here
+$db->query("SELECT * FROM t WHERE id = " . $id);
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, variables: ["$id"] })]);
+    assert.ok(flows.length > 0);
+  });
+
+  test("taint does not cross function scopes", () => {
+    const code = `<?php
+function a() {
+  $id = $_GET['id'];
+  return $id;
+}
+function b($db, $id) {
+  return $db->query("SELECT * FROM t WHERE id = " . $id);
+}
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 7, variables: ["$id"] })]);
+    assert.strictEqual(flows.length, 0, "$id in b() is a parameter, not the $id of a()");
+  });
+
+  test("tracks taint far from the sink, across a multi-line assignment", () => {
+    const code = `<?php
+$filter =
+    $_GET['f'];
+${"$x = 1;\n".repeat(15)}$db->query("SELECT * FROM t WHERE f = '" . $filter . "'");
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 19, variables: ["$filter"] })]);
+    assert.ok(flows.length > 0, "Distance must not matter");
+    assert.deepStrictEqual(flows[0].path, ["$_GET['f']", "$filter", "query"]);
+  });
+
+  test("tracks taint through array elements and foreach", () => {
+    const code = `<?php
+$params = [];
+$params['id'] = $_GET['id'];
+$params['limit'] = 10;
+$db->query("SELECT * FROM t WHERE id = " . $params['id'] . " LIMIT " . $params['limit']);
+foreach ($_POST['ids'] as $id) {
+  $db->query("DELETE FROM t WHERE id = $id");
+}
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [
+      makeSQLCall({ line: 5, variables: ["$params"] }),
+      makeSQLCall({ line: 7, method: "query", variables: ["$id"] }),
+    ]);
+    assert.strictEqual(flows.filter((f) => f.sink.line === 5).length, 1, "Only $params['id'] is tainted");
+    assert.ok(flows.some((f) => f.sink.line === 7 && f.source.type === "POST"), "foreach over $_POST taints $id");
+  });
+
+  test("tracks framework request input", () => {
+    const code = `<?php
+function show(Request $request) {
+  $id = $request->input('id');
+  return DB::select("SELECT * FROM t WHERE id = " . $id);
+}
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, method: "select", variables: ["$id"] })]);
+    assert.ok(flows.length > 0);
+    assert.strictEqual(flows[0].source.type, "REQUEST");
+    assert.strictEqual(flows[0].risk, "HIGH");
+  });
+
+  test("filter_input without a numeric filter is raw input", () => {
+    const code = `<?php
+$name = filter_input(INPUT_GET, 'name');
+$id = filter_input(INPUT_GET, 'id', FILTER_VALIDATE_INT);
+$db->query("SELECT * FROM t WHERE name = '" . $name . "' AND id = " . $id);
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 4, variables: ["$name", "$id"] })]);
+    assert.strictEqual(flows.length, 1);
+    assert.strictEqual(flows[0].source.type, "GET");
+    assert.ok(flows[0].path.includes("$name"));
+  });
+
+  test("falls back to variable values for sinks that are not detected queries", () => {
+    const code = `<?php
+$id = $_GET['id'];
+$repo->run($id);
+?>`;
+    const flows = analyzer.analyzeTaintFlow(code, [makeSQLCall({ line: 3, method: "run", variables: ["$id"] })]);
+    assert.strictEqual(flows.length, 1);
+    assert.strictEqual(flows[0].source.variable, "$_GET['id']");
   });
 });

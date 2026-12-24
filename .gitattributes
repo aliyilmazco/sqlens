@@ -1,0 +1,2 @@
+# The line ends of .editorconfig in every checkout, also on Windows.
+* text=auto eol=lf

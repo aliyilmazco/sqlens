@@ -5,6 +5,11 @@
 		"lib": [
 			"ES2022"
 		],
+		"types": [
+			"mocha",
+			"node",
+			"vscode"
+		],
 		"sourceMap": true,
 		"rootDir": "src",
 		"strict": true,

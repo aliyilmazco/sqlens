@@ -6,21 +6,37 @@ on:
   pull_request:
     branches: [main]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
-  build:
-    runs-on: ubuntu-latest
+  test:
+    name: Test (${{ matrix.os }}, VS Code ${{ matrix.vscode }})
+    runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional || false }}
     strategy:
+      fail-fast: false
       matrix:
-        node-version: [20, 22]
+        # The oldest supported version (engines.vscode) and the current release.
+        os: [ubuntu-latest]
+        vscode: ["1.103.0", "stable"]
+        include:
+          # Reported, but does not hold up a merge.
+          - os: windows-latest
+            vscode: stable
+            optional: true
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - name: Use Node.js ${{ matrix.node-version }}
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
-          node-version: ${{ matrix.node-version }}
-          cache: "npm"
+          node-version: 24
+          cache: npm
 
       - name: Install dependencies
         run: npm ci
@@ -31,8 +47,44 @@ jobs:
       - name: Lint
         run: npm run lint
 
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+
       - name: Build
         run: node esbuild.js --production
 
-      - name: Run tests
+      - name: Run tests in VS Code
+        if: runner.os == 'Linux'
         run: xvfb-run -a npm test
+        env:
+          VSCODE_TEST_VERSION: ${{ matrix.vscode }}
+
+      - name: Run tests in VS Code
+        if: runner.os != 'Linux'
+        run: npm test
+        env:
+          VSCODE_TEST_VERSION: ${{ matrix.vscode }}
+
+  package:
+    name: Package
+    needs: test
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Package VSIX
+        run: npx --yes @vscode/vsce@4.1.1 package --out sqlens.vsix
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: sqlens-vsix
+          path: sqlens.vsix

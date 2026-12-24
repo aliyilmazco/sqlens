@@ -38,57 +38,6 @@ suite("SQLDetector Test Suite", () => {
     assert.ok(!detector.isValidSQL(""));
   });
 
-  test("extractSQLType returns correct types", () => {
-    assert.strictEqual(detector.extractSQLType("SELECT * FROM users"), "SELECT");
-    assert.strictEqual(
-      detector.extractSQLType("INSERT INTO users VALUES (1)"),
-      "INSERT"
-    );
-    assert.strictEqual(
-      detector.extractSQLType("UPDATE users SET name = 'x'"),
-      "UPDATE"
-    );
-    assert.strictEqual(
-      detector.extractSQLType("DELETE FROM users WHERE id = 1"),
-      "DELETE"
-    );
-    assert.strictEqual(
-      detector.extractSQLType("some random text"),
-      "UNKNOWN"
-    );
-  });
-
-  test("extractTables extracts table names from FROM clause", () => {
-    const tables = detector.extractTables(
-      "SELECT * FROM users JOIN posts ON users.id = posts.user_id"
-    );
-    assert.ok(tables.length >= 1, "Should extract at least one table");
-  });
-
-  test("extractTables extracts table from UPDATE", () => {
-    const tables = detector.extractTables("UPDATE users SET name = 'test'");
-    assert.ok(tables.length >= 1, "Should extract table from UPDATE");
-  });
-
-  test("extractTables extracts table from INSERT INTO", () => {
-    const tables = detector.extractTables(
-      "INSERT INTO users (name) VALUES ('test')"
-    );
-    assert.ok(tables.length >= 1, "Should extract table from INSERT INTO");
-  });
-
-  test("extractColumns returns * for SELECT *", () => {
-    const columns = detector.extractColumns("SELECT * FROM users");
-    assert.ok(columns.includes("*"), "Should return *");
-  });
-
-  test("extractColumns returns column names", () => {
-    const columns = detector.extractColumns(
-      "SELECT name, email FROM users"
-    );
-    assert.ok(columns.length >= 2, "Should extract column names");
-  });
-
   test("returns zero queries for non-PHP code", () => {
     const result = detector.detectSQLInDocument("Just some plain text");
     assert.strictEqual(result.totalQueries, 0);
@@ -105,6 +54,71 @@ suite("SQLDetector Test Suite", () => {
         "Should count risky queries"
       );
     }
+  });
+
+  test("treats numeric sprintf with direct user input as safe enough", () => {
+    const code = `<?php
+      $db->query(sprintf("SELECT * FROM users WHERE id = %d", $_GET['id']));
+    ?>`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 1, "Should find the sprintf query");
+    assert.ok(result.queries[0].isSafe, "Numeric sprintf placeholder should remain safe");
+    assert.strictEqual(result.riskyQueries, 0, "Should not count numerically validated query as risky");
+  });
+
+  test("treats inline intval concatenation as safe enough", () => {
+    const code = `<?php
+      $db->query("SELECT * FROM users WHERE id = " . intval($_GET['id']));
+    ?>`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 1, "Should find the concatenated query");
+    assert.ok(result.queries[0].isSafe, "Inline intval should keep query safe");
+    assert.strictEqual(result.riskyQueries, 0, "Should not count inline intval query as risky");
+  });
+
+  test("treats inline escaping concatenation as safe enough", () => {
+    const code = `<?php
+      $db->query("SELECT * FROM users WHERE name = '" . $cms->escapeString($_POST['name']) . "'");
+    ?>`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 1, "Should find the escaped concatenated query");
+    assert.ok(result.queries[0].isSafe, "Inline escaping should keep query safe");
+    assert.strictEqual(result.riskyQueries, 0, "Should not count inline escaping query as risky");
+  });
+
+  test("treats is_numeric guards as safe enough", () => {
+    const code = `<?php
+      if (is_numeric($_POST['id'])) {
+        $db->query(sprintf("SELECT * FROM users WHERE id = %s", $_POST['id']));
+      }
+    ?>`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 1, "Should find the guarded query");
+    assert.ok(result.queries[0].isSafe, "Guarded numeric input should keep query safe");
+    assert.strictEqual(result.riskyQueries, 0, "Should not count guard-protected query as risky");
+  });
+
+  test("treats legacy-escaped string interpolation as safe enough", () => {
+    const code = `<?php
+      $value = $cms->escapeString($cms->prepareForDb($_POST['value']));
+      $db->query(sprintf("SELECT * FROM translations WHERE value = '%s'", $value));
+    ?>`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 1, "Should find the escaped sprintf query");
+    assert.ok(result.queries[0].isSafe, "Legacy escaping should keep query safe");
+    assert.strictEqual(result.riskyQueries, 0, "Should not count legacy-escaped query as risky");
+  });
+
+  test("does not treat unrelated escaping helpers as safe enough", () => {
+    const code = `<?php
+      $safe = $cms->escapeString($_POST['safe']);
+      $value = $_POST['value'];
+      $db->query(sprintf("SELECT * FROM translations WHERE value = '%s'", $value));
+    ?>`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 1, "Should find the unsafe sprintf query");
+    assert.ok(!result.queries[0].isSafe, "Unrelated escaping should not make the query safe");
+    assert.strictEqual(result.riskyQueries, 1, "Should still count the query as risky");
   });
 
   test("isValidSQL recognizes REPLACE", () => {
@@ -151,59 +165,6 @@ suite("SQLDetector Test Suite", () => {
     assert.ok(detector.isValidSQL("LOCK TABLES users WRITE"));
   });
 
-  test("extractSQLType returns REPLACE", () => {
-    assert.strictEqual(detector.extractSQLType("REPLACE INTO users VALUES (1)"), "REPLACE");
-  });
-
-  test("extractSQLType returns TRUNCATE", () => {
-    assert.strictEqual(detector.extractSQLType("TRUNCATE TABLE users"), "TRUNCATE");
-  });
-
-  test("extractSQLType returns EXPLAIN", () => {
-    assert.strictEqual(detector.extractSQLType("EXPLAIN SELECT * FROM users"), "EXPLAIN");
-  });
-
-  test("extractSQLType returns WITH for CTE", () => {
-    assert.strictEqual(detector.extractSQLType("WITH cte AS (SELECT 1) SELECT * FROM cte"), "WITH");
-  });
-
-  test("extractSQLType returns BEGIN", () => {
-    assert.strictEqual(detector.extractSQLType("BEGIN"), "BEGIN");
-  });
-
-  test("extractSQLType returns COMMIT", () => {
-    assert.strictEqual(detector.extractSQLType("COMMIT"), "COMMIT");
-  });
-
-  test("extractSQLType returns ROLLBACK", () => {
-    assert.strictEqual(detector.extractSQLType("ROLLBACK"), "ROLLBACK");
-  });
-
-  test("extractSQLType returns GRANT", () => {
-    assert.strictEqual(detector.extractSQLType("GRANT ALL ON db.*"), "GRANT");
-  });
-
-  test("extractTables handles backtick-quoted names", () => {
-    const tables = detector.extractTables("SELECT * FROM \`users\` JOIN \`posts\` ON \`users\`.id = \`posts\`.user_id");
-    assert.ok(tables.some((t) => t === "users"), "Should extract backtick-quoted users");
-    assert.ok(tables.some((t) => t === "posts"), "Should extract backtick-quoted posts");
-  });
-
-  test("extractTables handles schema-qualified names", () => {
-    const tables = detector.extractTables("SELECT * FROM mydb.users");
-    assert.ok(tables.some((t) => t === "users"), "Should extract schema-qualified table");
-  });
-
-  test("extractTables handles DELETE FROM", () => {
-    const tables = detector.extractTables("DELETE FROM sessions WHERE expired = 1");
-    assert.ok(tables.some((t) => t === "sessions"), "Should extract table from DELETE");
-  });
-
-  test("extractTables handles REPLACE INTO", () => {
-    const tables = detector.extractTables("REPLACE INTO cache (key_col, value) VALUES ('k', 'v')");
-    assert.ok(tables.some((t) => t === "cache"), "Should extract table from REPLACE INTO");
-  });
-
   test("detects multiple frameworks in same file", () => {
     const code = `<?php
       $pdo->query("SELECT * FROM users");
@@ -214,10 +175,30 @@ suite("SQLDetector Test Suite", () => {
     assert.ok(result.totalQueries >= 3, "Should find 3+ queries");
   });
 
+  test("isValidSQL needs a whole keyword and skips leading comments", () => {
+    assert.ok(!detector.isValidSQL("selection"));
+    assert.ok(!detector.isValidSQL("users"));
+    assert.ok(!detector.isValidSQL("settings page"));
+    assert.ok(detector.isValidSQL("/* report */ SELECT 1"));
+    assert.ok(detector.isValidSQL("(SELECT 1) UNION (SELECT 2)"));
+  });
+
+  test("reports taint flows per query", () => {
+    const code = `<?php
+$id = $_GET['id'];
+$db->query("SELECT * FROM users WHERE id = $id");
+$db->query("SELECT * FROM users");
+`;
+    const result = detector.detectSQLInDocument(code);
+    assert.strictEqual(result.totalQueries, 2);
+    assert.strictEqual(result.riskyQueries, 1);
+    assert.strictEqual(result.taintFlows!.length, 1);
+    assert.deepStrictEqual(result.taintFlows![0].path, ["$_GET['id']", "$id", "query"]);
+    assert.strictEqual(result.queries[0].safetySignals.taintRisk, "HIGH");
+    assert.deepStrictEqual(result.queries[0].safetySignals.taintSources, ["$_GET['id']"]);
+  });
+
   test("handles empty SQL string gracefully", () => {
     assert.ok(!detector.isValidSQL(""));
-    assert.strictEqual(detector.extractSQLType(""), "UNKNOWN");
-    assert.deepStrictEqual(detector.extractTables(""), []);
-    assert.deepStrictEqual(detector.extractColumns(""), []);
   });
 });

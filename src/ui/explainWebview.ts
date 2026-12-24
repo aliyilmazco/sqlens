@@ -1,13 +1,21 @@
 import * as vscode from "vscode";
-import { ConfigManager } from "../utils/config";
-import { DatabaseConnection } from "../db/types";
-import { MySQLConnection } from "../db/mysql";
-import { PostgreSQLConnection } from "../db/pg";
+import { randomBytes } from "crypto";
+import { dedentSql } from "../analysis/sqlSummary";
+
+interface ExplainResult {
+  query: string;
+  plan: any[];
+  warnings: string[];
+  suggestions: string[];
+}
 
 export class ExplainWebviewProvider implements vscode.WebviewViewProvider {
   public static readonly viewType = "sqlensExplainView";
 
   private _view?: vscode.WebviewView;
+  /** Last result or error: sent again when the view (re)loads, so nothing is lost while it opens. */
+  private _lastMessage?: object;
+  private _outputChannel?: vscode.OutputChannel;
 
   constructor(private readonly _extensionContext: vscode.ExtensionContext) {}
 
@@ -25,123 +33,86 @@ export class ExplainWebviewProvider implements vscode.WebviewViewProvider {
 
     webviewView.webview.html = this._getHtmlForWebview(webviewView.webview);
 
-    webviewView.webview.onDidReceiveMessage(
-      (message) => {
-        switch (message.type) {
-          case "explain":
-            this.handleExplainRequest(message.sql);
-            break;
-        }
-      },
-      undefined,
-      this._extensionContext.subscriptions
-    );
+    const messageListener = webviewView.webview.onDidReceiveMessage((message) => {
+      if (message?.type === "ready" && this._lastMessage) {
+        void webviewView.webview.postMessage(this._lastMessage);
+      }
+    });
+
+    webviewView.onDidDispose(() => {
+      messageListener.dispose();
+      if (this._view === webviewView) {
+        this._view = undefined;
+      }
+    });
   }
 
-  public showExplainPlan(sql: string) {
-    if (this._view) {
-      this._view.show?.(true);
-      this._view.webview.postMessage({ type: "showExplain", sql: sql });
-    } else {
-      this.showInOutputChannel(sql, null);
+  public showExplainResult(explained: ExplainResult) {
+    const result = { ...explained, query: dedentSql(explained.query) };
+    if (!this.postToView({ type: "explainResult", result })) {
+      this.showInOutputChannel(result);
     }
   }
 
-  public showExplainResult(result: {
-    query: string;
-    plan: any[];
-    warnings: string[];
-    suggestions: string[];
-  }) {
-    if (this._view) {
-      this._view.show?.(true);
-      this._view.webview.postMessage({ type: "explainResult", result });
-    } else {
-      this.showInOutputChannel(result.query, result);
-    }
+  public showError(message: string) {
+    this.postToView({ type: "error", message });
   }
 
-  private showInOutputChannel(
-    sql: string,
-    result: { query: string; plan: any[]; warnings: string[]; suggestions: string[] } | null
-  ) {
-    const output = vscode.window.createOutputChannel("SQLens - Explain");
+  /** Returns false when the view has not been opened yet. */
+  private postToView(message: object): boolean {
+    this._lastMessage = message;
+    if (!this._view) {
+      return false;
+    }
+    this._view.show?.(true);
+    void this._view.webview.postMessage(message);
+    return true;
+  }
+
+  private getOutputChannel(): vscode.OutputChannel {
+    if (!this._outputChannel) {
+      this._outputChannel = vscode.window.createOutputChannel("SQLens - Explain");
+      this._extensionContext.subscriptions.push(this._outputChannel);
+    }
+    return this._outputChannel;
+  }
+
+  private showInOutputChannel({ query, plan, warnings, suggestions }: ExplainResult) {
+    const output = this.getOutputChannel();
     output.clear();
     output.appendLine("-- SQL Explain Plan --\n");
-    output.appendLine(sql);
+    output.appendLine(query);
 
-    if (result) {
-      if (result.plan.length > 0) {
-        output.appendLine("\n-- Execution Plan --");
-        const keys = Object.keys(result.plan[0]);
-        output.appendLine(keys.join("\t"));
-        output.appendLine("-".repeat(keys.length * 15));
-        for (const row of result.plan) {
-          output.appendLine(keys.map((k) => String(row[k] ?? "")).join("\t"));
-        }
+    if (plan.length > 0) {
+      output.appendLine("\n-- Execution Plan --");
+      const keys = Object.keys(plan[0]);
+      output.appendLine(keys.join("\t"));
+      output.appendLine("-".repeat(keys.length * 15));
+      for (const row of plan) {
+        output.appendLine(keys.map((k) => String(row[k] ?? "")).join("\t"));
       }
+    }
 
-      if (result.warnings.length > 0) {
-        output.appendLine("\n-- Warnings --");
-        for (const w of result.warnings) {
-          output.appendLine(`[WARN] ${w}`);
-        }
-      }
+    if (warnings.length > 0) {
+      output.appendLine("\n-- Warnings --");
+      warnings.forEach((warning) => output.appendLine(`[WARN] ${warning}`));
+    }
 
-      if (result.suggestions.length > 0) {
-        output.appendLine("\n-- Suggestions --");
-        for (const s of result.suggestions) {
-          output.appendLine(`-> ${s}`);
-        }
-      }
+    if (suggestions.length > 0) {
+      output.appendLine("\n-- Suggestions --");
+      suggestions.forEach((suggestion) => output.appendLine(`-> ${suggestion}`));
     }
 
     output.show(true);
   }
 
-  private async handleExplainRequest(sql: string) {
-    const config = new ConfigManager();
-    const driver = config.get<string>("schema.driver");
-    const db: DatabaseConnection = driver === "postgresql"
-      ? new PostgreSQLConnection()
-      : new MySQLConnection();
-
-    try {
-      await db.connect();
-      const plan = await db.explainQuery(sql);
-
-      const warnings: string[] = [];
-      const suggestions: string[] = [];
-
-      for (const row of plan) {
-        if (row.type === "ALL" || row.Type === "ALL") {
-          warnings.push("Full table scan detected");
-          suggestions.push("Consider adding an index on the filtered columns");
-        }
-        if (row.key === null && row.Key === null) {
-          warnings.push("No index used for this query");
-        }
-      }
-
-      this._view?.webview.postMessage({
-        type: "explainResult",
-        result: { query: sql, plan, warnings, suggestions },
-      });
-    } catch (error) {
-      this._view?.webview.postMessage({
-        type: "error",
-        message: `Explain failed: ${error instanceof Error ? error.message : error}. Check your database connection settings.`,
-      });
-    } finally {
-      await db.disconnect();
-    }
-  }
-
-  private _getHtmlForWebview(_webview: vscode.Webview) {
+  private _getHtmlForWebview(webview: vscode.Webview) {
+    const nonce = randomBytes(16).toString("base64");
     return `<!DOCTYPE html>
     <html lang="en">
     <head>
         <meta charset="UTF-8">
+        <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src ${webview.cspSource} 'unsafe-inline'; script-src 'nonce-${nonce}';">
         <meta name="viewport" content="width=device-width, initial-scale=1.0">
         <title>SQL Explain Plan</title>
         <style>
@@ -231,7 +202,7 @@ export class ExplainWebviewProvider implements vscode.WebviewViewProvider {
             </div>
         </div>
 
-        <script>
+        <script nonce="${nonce}">
             const vscode = acquireVsCodeApi();
 
             function escapeHtml(str) {
@@ -244,9 +215,6 @@ export class ExplainWebviewProvider implements vscode.WebviewViewProvider {
                 const message = event.data;
                 
                 switch (message.type) {
-                    case 'showExplain':
-                        showExplainRequest(message.sql);
-                        break;
                     case 'explainResult':
                         showExplainResult(message.result);
                         break;
@@ -255,18 +223,6 @@ export class ExplainWebviewProvider implements vscode.WebviewViewProvider {
                         break;
                 }
             });
-            
-            function showExplainRequest(sql) {
-                document.getElementById('content').innerHTML = \`
-                    <div class="explain-container">
-                        <div class="section-title">SQL Query</div>
-                        <div class="sql-query">\${escapeHtml(sql)}</div>
-                        <p>Running EXPLAIN...</p>
-                    </div>
-                \`;
-                
-                vscode.postMessage({ type: 'explain', sql: sql });
-            }
             
             function showExplainResult(result) {
                 const warningsHtml = result.warnings.length > 0 ? \`
@@ -332,6 +288,8 @@ export class ExplainWebviewProvider implements vscode.WebviewViewProvider {
                     </div>
                 \`;
             }
+
+            vscode.postMessage({ type: 'ready' });
         </script>
     </body>
     </html>`;

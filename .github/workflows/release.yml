@@ -1,0 +1,117 @@
+name: Release
+
+# Runs when a version tag (v1.1.0, ...) is pushed: tests and packages the
+# extension, attaches the VSIX to a GitHub release and publishes it to the
+# stores that are turned on.
+#
+# No access token is stored. Each store trusts this repository and this file
+# instead ("trusted publishing"), which its owner sets up once:
+#
+#   VS Code Marketplace  https://marketplace.visualstudio.com/manage, the
+#                        publisher, "Trusted Publishing"
+#   Open VSX             https://open-vsx.org/user-settings/trusted-publishers
+#
+# Then set the repository variable PUBLISH_MARKETPLACE or PUBLISH_OPEN_VSX to
+# "true" (Settings > Secrets and variables > Actions > Variables).
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Test and package
+    runs-on: ubuntu-latest
+
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check that the tag matches package.json and the changelog has a date
+        run: |
+          VERSION="$(jq -r .version package.json)"
+          test "${GITHUB_REF_NAME#v}" = "$VERSION" || { echo "Tag $GITHUB_REF_NAME does not match version $VERSION"; exit 1; }
+          grep -qE "^## \[$VERSION\] - [0-9]{4}-[0-9]{2}-[0-9]{2}$" CHANGELOG.md || { echo "CHANGELOG.md has no release date for $VERSION"; exit 1; }
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Audit runtime dependencies
+        run: npm audit --omit=dev --audit-level=high
+
+      - name: Test
+        run: xvfb-run -a npm test
+
+      - name: Package VSIX
+        run: npx --yes @vscode/vsce@4.1.1 package --out "sqlens-${GITHUB_REF_NAME#v}.vsix"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: vsix
+          path: sqlens-*.vsix
+          if-no-files-found: error
+
+  github:
+    name: GitHub release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+
+      - name: Create the release
+        run: gh release create "$GITHUB_REF_NAME" sqlens-*.vsix --verify-tag --generate-notes
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+
+  marketplace:
+    name: VS Code Marketplace
+    needs: build
+    if: vars.PUBLISH_MARKETPLACE == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+
+      - name: Publish
+        run: npx --yes @vscode/vsce@4.1.1 publish --oidc --packagePath sqlens-*.vsix
+
+  open-vsx:
+    name: Open VSX
+    needs: build
+    if: vars.PUBLISH_OPEN_VSX == 'true'
+    runs-on: ubuntu-latest
+    permissions:
+      id-token: write
+
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+
+      - uses: actions/download-artifact@v8
+        with:
+          name: vsix
+
+      - name: Publish
+        run: npx --yes ovsx@1.5.0 publish --trusted-publishing sqlens-*.vsix

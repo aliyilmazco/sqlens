@@ -14,8 +14,9 @@ Brief description of the changes.
 ## Checklist
 
 - [ ] `npm run compile` passes (types + lint + build)
-- [ ] Tests added/updated for changes
-- [ ] Documentation updated if needed
+- [ ] `npm test` passes
+- [ ] Tests added/updated, also for similar code that must not be reported
+- [ ] README and CHANGELOG updated if users will notice the change
 - [ ] No hardcoded credentials or sensitive data
 
 ## Related Issues

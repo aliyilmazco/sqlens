@@ -4,6 +4,8 @@
 .claude/**
 out/**
 test-project/**
+docs/**
+CONTRIBUTING.md
 node_modules/**
 src/**
 .gitignore

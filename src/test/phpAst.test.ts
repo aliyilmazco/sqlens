@@ -190,6 +190,83 @@ suite("PHPASTAnalyzer Test Suite", () => {
     assert.ok(results[0].usesSprintfInterpolation, "Should detect sprintf interpolation");
   });
 
+  test("treats numeric sprintf placeholders as validated", () => {
+    const code = `<?php
+      $db->query(sprintf("SELECT * FROM users WHERE id = %d", $_GET['id']));
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.length > 0, "Should detect sprintf SQL");
+    assert.deepStrictEqual(
+      results[0].safetySignals.sprintfPlaceholderTypes,
+      ["d"],
+      "Should capture numeric sprintf placeholder type"
+    );
+    assert.ok(
+      results[0].safetySignals.hasNumericValidation,
+      "Should treat numeric sprintf placeholders as validated"
+    );
+    assert.ok(results[0].isSafe, "Numeric sprintf placeholders should be considered safe enough");
+  });
+
+  test("treats inline intval concatenation as validated", () => {
+    const code = `<?php
+      $db->query("SELECT * FROM users WHERE id = " . intval($_GET['id']));
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.length > 0, "Should detect concatenated SQL");
+    assert.ok(results[0].safetySignals.hasNumericValidation, "Should detect inline numeric validation");
+    assert.ok(results[0].safetySignals.hasLegacySafeHandling, "Should mark inline intval as safe handling");
+    assert.ok(results[0].isSafe, "Inline intval should be considered safe enough");
+  });
+
+  test("treats inline escapeString concatenation as escaped", () => {
+    const code = `<?php
+      $db->query("SELECT * FROM users WHERE name = '" . $cms->escapeString($_POST['name']) . "'");
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.length > 0, "Should detect concatenated SQL");
+    assert.ok(results[0].safetySignals.hasEscaping, "Should detect inline escaping");
+    assert.ok(results[0].safetySignals.hasLegacySafeHandling, "Should mark inline escaping as safe handling");
+    assert.ok(results[0].isSafe, "Inline escaping should be considered safe enough");
+  });
+
+  test("treats is_numeric guards as numeric validation for direct input", () => {
+    const code = `<?php
+      if (is_numeric($_POST['id'])) {
+        $db->query(sprintf("SELECT * FROM users WHERE id = %s", $_POST['id']));
+      }
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.length > 0, "Should detect guarded sprintf SQL");
+    assert.ok(results[0].safetySignals.hasNumericValidation, "Should detect guard-based numeric validation");
+    assert.ok(results[0].safetySignals.hasLegacySafeHandling, "Should mark guard-based numeric validation as safe handling");
+    assert.ok(results[0].isSafe, "Guard-based numeric validation should be considered safe enough");
+  });
+
+  test("detects legacy escaping around string sprintf interpolation", () => {
+    const code = `<?php
+      $value = $cms->escapeString($cms->prepareForDb($_POST['value']));
+      $db->query(sprintf("SELECT * FROM translations WHERE value = '%s'", $value));
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.length > 0, "Should detect escaped sprintf SQL");
+    assert.ok(results[0].safetySignals.hasEscaping, "Should detect legacy escaping helpers");
+    assert.ok(results[0].safetySignals.hasLegacySafeHandling, "Should mark legacy escaping as safe handling");
+    assert.ok(results[0].isSafe, "Escaped sprintf string placeholders should be considered safe enough");
+  });
+
+  test("does not trust unrelated escaping helpers for sprintf safety", () => {
+    const code = `<?php
+      $safe = $cms->escapeString($_POST['safe']);
+      $value = $_POST['value'];
+      $db->query(sprintf("SELECT * FROM translations WHERE value = '%s'", $value));
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.length > 0, "Should detect sprintf SQL");
+    assert.ok(!results[0].safetySignals.hasEscaping, "Should not trust unrelated escaping helpers");
+    assert.ok(!results[0].safetySignals.hasLegacySafeHandling, "Should not mark unrelated escaping as safe handling");
+  });
+
   test("detects query inside foreach loop", () => {
     const code = `<?php
     foreach ($ids as $id) {
@@ -318,5 +395,68 @@ suite("PHPASTAnalyzer Test Suite", () => {
     const results = analyzer.analyzePHPCode(code);
     assert.ok(results.length > 0, "Should detect Doctrine fetchOne");
     assert.strictEqual(results[0].framework, "doctrine");
+  });
+
+  test("renders encapsed parts (php-parser encapsedpart nodes) as PHP source", () => {
+    const code = `<?php
+      $pdo->query("SELECT * FROM users WHERE name = '$name' AND id = {$ids['a']} AND t = {$this->t}");
+    ?>`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.strictEqual(results.length, 1);
+    assert.strictEqual(results[0].sql, "SELECT * FROM users WHERE name = '$name' AND id = {$ids['a']} AND t = {$this->t}");
+    assert.deepStrictEqual(results[0].variables.sort(), ["$ids", "$name", "$this"]);
+    assert.strictEqual(results[0].safetySignals.hasDynamicParts, true);
+  });
+
+  test("recovers queries from a file with a syntax error", () => {
+    const code = `<?php
+$pdo->query("SELECT * FROM users");
+$x = $pdo->query("SELECT * FROM posts WHERE
+$y = 2;`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.ok(results.some((r) => r.sql === "SELECT * FROM users"), "Should keep queries before the error");
+  });
+
+  test("positions point at the method name, sqlRange at the SQL argument", () => {
+    const code = `<?php
+$rows = $this->db?->query(
+  "SELECT * FROM users"
+);`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.strictEqual(results.length, 1);
+    assert.strictEqual(results[0].line, 2);
+    assert.strictEqual(results[0].column, 20);
+    assert.deepStrictEqual(results[0].sqlRange, { startLine: 3, startColumn: 2, endLine: 3, endColumn: 23 });
+  });
+
+  test("detects procedural pg_* and legacy mysql_* calls", () => {
+    const code = `<?php
+pg_query($conn, "SELECT 1 FROM t");
+pg_query_params($conn, "SELECT * FROM t WHERE id = $1", [$id]);
+mysql_query("SELECT 2 FROM t");
+exec("ls -la");`;
+    const results = analyzer.analyzePHPCode(code);
+    assert.deepStrictEqual(results.map((r) => r.method), ["pg_query", "pg_query_params", "mysql_query"]);
+    assert.deepStrictEqual(results.map((r) => r.hasBinding), [false, true, false]);
+  });
+
+  test("enclosingFunctions lists every enclosing function, innermost first", () => {
+    const code = `<?php
+class Repo {
+  public function lock($id) {
+    DB::transaction(function () use ($id) {
+      return DB::select('SELECT id FROM t WHERE id = ? FOR UPDATE', [$id]);
+    });
+  }
+}`;
+    const [call] = new PHPASTAnalyzer().analyzePHPCode(code).filter((c) => c.sql.startsWith("SELECT"));
+    const scopes = call.enclosingFunctions ?? [];
+    assert.strictEqual(scopes.length, 2);
+    assert.ok(scopes[0].startsWith("DB::transaction(function () use ($id) {"), scopes[0]);
+    assert.ok(scopes[1].includes("public function lock($id)") || scopes[1].startsWith("function lock($id)"), scopes[1]);
+    assert.deepStrictEqual(
+      new PHPASTAnalyzer().analyzePHPCode("<?php $pdo->query('SELECT 1');")[0].enclosingFunctions,
+      []
+    );
   });
 });

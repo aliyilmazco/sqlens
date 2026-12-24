@@ -1,8 +1,8 @@
 {
   "name": "sqlens",
   "displayName": "SQLens",
-  "description": "VS Code extension for PHP SQL query analysis, visualization and optimization",
-  "version": "0.0.1",
+  "description": "Finds SQL in PHP code and checks it for SQL injection, data-loss risks and performance problems; optional read-only preview and EXPLAIN.",
+  "version": "1.1.0",
   "publisher": "aliyilmazco",
   "license": "MIT",
   "icon": "images/icon.png",
@@ -10,28 +10,61 @@
     "type": "git",
     "url": "https://github.com/aliyilmazco/sqlens.git"
   },
+  "homepage": "https://github.com/aliyilmazco/sqlens#readme",
+  "bugs": {
+    "url": "https://github.com/aliyilmazco/sqlens/issues"
+  },
+  "galleryBanner": {
+    "color": "#1e1e1e",
+    "theme": "dark"
+  },
   "engines": {
     "vscode": "^1.103.0"
   },
   "categories": [
     "Programming Languages",
     "Linters",
-    "Debuggers",
     "Other"
   ],
   "keywords": [
     "php",
     "sql",
-    "mysql",
-    "database",
-    "query",
-    "analysis",
+    "sql-injection",
     "security",
+    "static-analysis",
+    "mysql",
+    "postgresql",
+    "wordpress",
+    "laravel",
+    "pdo",
+    "explain",
     "performance"
   ],
   "activationEvents": [
-    "onLanguage:php"
+    "onLanguage:php",
+    "workspaceContains:**/*.php",
+    "workspaceContains:**/*.phtml"
   ],
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Static analysis works in Restricted Mode. Live database preview and EXPLAIN are disabled, and database settings from the workspace are ignored until the workspace is trusted.",
+      "restrictedConfigurations": [
+        "sqlens.schema.driver",
+        "sqlens.schema.host",
+        "sqlens.schema.port",
+        "sqlens.schema.database",
+        "sqlens.schema.user",
+        "sqlens.schema.password",
+        "sqlens.schema.sslCaFile",
+        "sqlens.schema.ssl",
+        "sqlens.preview.enabled",
+        "sqlens.preview.allowNonSelect",
+        "sqlens.preview.rowLimit",
+        "sqlens.preview.timeoutMs"
+      ]
+    }
+  },
   "main": "./dist/extension.js",
   "contributes": {
     "commands": [
@@ -62,13 +95,23 @@
         "category": "SQLens"
       },
       {
-        "command": "sqlens.testExtension",
-        "title": "Test Extension",
+        "command": "sqlens.disableRule",
+        "title": "Disable Rule",
         "category": "SQLens"
       },
       {
-        "command": "sqlens.resetExtension",
-        "title": "Reset Extension",
+        "command": "sqlens.enableAllRules",
+        "title": "Enable All Rules",
+        "category": "SQLens"
+      },
+      {
+        "command": "sqlens.setDatabasePassword",
+        "title": "Set Database Password",
+        "category": "SQLens"
+      },
+      {
+        "command": "sqlens.clearDatabasePassword",
+        "title": "Clear Database Password",
         "category": "SQLens"
       }
     ],
@@ -77,13 +120,14 @@
         {
           "id": "sqlensQueriesView",
           "name": "SQL Queries",
-          "when": "resourceExtname == .php",
+          "when": "sqlens.enabled",
           "icon": "$(database)"
         },
         {
+          "type": "webview",
           "id": "sqlensExplainView",
           "name": "SQL Explain Plan",
-          "when": "resourceExtname == .php",
+          "when": "sqlens.enabled",
           "icon": "$(graph)"
         }
       ]
@@ -91,15 +135,41 @@
     "viewsWelcome": [
       {
         "view": "sqlensQueriesView",
-        "contents": "No SQL queries found in the current workspace.\n[Refresh](command:sqlens.refreshQueries)"
+        "contents": "No SQL queries found in the workspace PHP files (folders matching sqlens.workspaceScan.exclude are skipped).\n[Refresh](command:sqlens.refreshQueries)"
       }
     ],
     "menus": {
       "view/title": [
         {
           "command": "sqlens.refreshQueries",
-          "when": "view == sqlensQueriesView",
+          "when": "view == sqlensQueriesView && sqlens.enabled",
           "group": "navigation"
+        }
+      ],
+      "commandPalette": [
+        {
+          "command": "sqlens.previewQuery",
+          "when": "false"
+        },
+        {
+          "command": "sqlens.explainQuery",
+          "when": "false"
+        },
+        {
+          "command": "sqlens.copyQuery",
+          "when": "false"
+        },
+        {
+          "command": "sqlens.showSafetyInfo",
+          "when": "false"
+        },
+        {
+          "command": "sqlens.disableRule",
+          "when": "false"
+        },
+        {
+          "command": "sqlens.refreshQueries",
+          "when": "sqlens.enabled"
         }
       ]
     },
@@ -109,7 +179,58 @@
         "sqlens.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Enable SQLens extension"
+          "description": "Enable SQLens: diagnostics, hovers, CodeLens, quick fixes and the SQL views. Takes effect immediately, no reload needed."
+        },
+        "sqlens.codeLens.enabled": {
+          "type": "boolean",
+          "default": true,
+          "description": "Show CodeLens actions above SQL queries."
+        },
+        "sqlens.codeLens.actions": {
+          "type": "array",
+          "default": [
+            "preview",
+            "explain",
+            "copy",
+            "safety"
+          ],
+          "uniqueItems": true,
+          "items": {
+            "type": "string",
+            "enum": [
+              "preview",
+              "explain",
+              "copy",
+              "safety"
+            ],
+            "enumDescriptions": [
+              "Preview results (SELECT only; static analysis unless sqlens.preview.enabled)",
+              "Show the execution plan",
+              "Copy the SQL to the clipboard",
+              "Safety summary (errors / warnings / safe)"
+            ]
+          },
+          "description": "Which CodeLens actions to show above each SQL query, in this order: preview, explain, copy, safety."
+        },
+        "sqlens.workspaceScan.exclude": {
+          "type": "array",
+          "default": [
+            "**/vendor/**",
+            "**/node_modules/**",
+            "**/storage/**",
+            "**/cache/**"
+          ],
+          "items": {
+            "type": "string"
+          },
+          "description": "Glob patterns (relative to the workspace folder) skipped by the SQL Queries view. Enabled files.exclude patterns are skipped as well."
+        },
+        "sqlens.workspaceScan.maxFiles": {
+          "type": "integer",
+          "default": 2000,
+          "minimum": 1,
+          "maximum": 20000,
+          "description": "Maximum number of PHP files (.php, .phtml, .inc) the SQL Queries view scans."
         },
         "sqlens.frameworks": {
           "type": "array",
@@ -119,9 +240,15 @@
             "wordpress",
             "ezsql",
             "laravel-db",
-            "doctrine"
+            "doctrine",
+            "mysql",
+            "pgsql",
+            "sqlsrv",
+            "oci8",
+            "odbc",
+            "db2"
           ],
-          "description": "PHP frameworks to detect SQL queries in",
+          "description": "Database APIs to analyze. Calls made through APIs that are not listed are ignored (calls SQLens cannot attribute to an API are always analyzed).",
           "items": {
             "type": "string",
             "enum": [
@@ -130,14 +257,16 @@
               "wordpress",
               "ezsql",
               "laravel-db",
-              "doctrine"
+              "doctrine",
+              "mysql",
+              "pgsql",
+              "sqlsrv",
+              "oci8",
+              "odbc",
+              "db2"
             ]
-          }
-        },
-        "sqlens.schema.autoDiscover": {
-          "type": "boolean",
-          "default": false,
-          "description": "Automatically discover database schema"
+          },
+          "uniqueItems": true
         },
         "sqlens.schema.driver": {
           "type": "string",
@@ -156,7 +285,7 @@
         "sqlens.schema.port": {
           "type": "number",
           "default": 3306,
-          "description": "Database port"
+          "description": "Database port. When not set, 3306 is used for MySQL and 5432 for PostgreSQL."
         },
         "sqlens.schema.database": {
           "type": "string",
@@ -171,12 +300,32 @@
         "sqlens.schema.password": {
           "type": "string",
           "default": "",
-          "description": "Database password"
+          "markdownDescription": "Database password in plain text. **Prefer the `SQLens: Set Database Password` command**, which keeps it in VS Code's secret storage (OS keychain); the stored secret takes precedence over this setting."
+        },
+        "sqlens.schema.ssl": {
+          "type": "string",
+          "default": "disable",
+          "enum": [
+            "disable",
+            "require",
+            "verify"
+          ],
+          "enumDescriptions": [
+            "Plain connection (local development databases).",
+            "Encrypt the connection without verifying the server certificate.",
+            "Encrypt and verify the server certificate (system CAs or sqlens.schema.sslCaFile)."
+          ],
+          "description": "TLS for the database connection."
+        },
+        "sqlens.schema.sslCaFile": {
+          "type": "string",
+          "default": "",
+          "description": "Optional path to a PEM file with the CA certificate(s) used when sqlens.schema.ssl is \"verify\"."
         },
         "sqlens.preview.enabled": {
           "type": "boolean",
           "default": false,
-          "description": "Enable query preview feature (requires database connection)"
+          "description": "Enable live query preview and EXPLAIN against the configured database. Queries run in a read-only transaction that is always rolled back. Use a database user with read-only privileges."
         },
         "sqlens.preview.rowLimit": {
           "type": "number",
@@ -190,20 +339,129 @@
           "default": 2000,
           "minimum": 500,
           "maximum": 10000,
-          "description": "Query timeout in milliseconds"
+          "description": "Statement timeout in milliseconds, enforced by the database server (MySQL MAX_EXECUTION_TIME, MariaDB max_statement_time, PostgreSQL statement_timeout)"
         },
         "sqlens.preview.allowNonSelect": {
           "type": "boolean",
           "default": false,
-          "description": "Allow non-SELECT queries for preview (NOT RECOMMENDED)"
+          "description": "Allow EXPLAIN for INSERT/UPDATE/DELETE statements. EXPLAIN never uses ANALYZE, so the statement is not executed. Preview always stays SELECT-only."
         },
         "sqlens.disabledRules": {
           "type": "array",
           "default": [],
-          "description": "List of rule types to disable (e.g. SELECT_STAR, NULL_COMPARISON). See documentation for all available rule types.",
+          "markdownDescription": "Rules to turn off, by name (see the rule table in the README). To silence a rule for one query, write `// sqlens-ignore-next-line RULE_NAME` above it. The **SQLens: Enable All Rules** command clears this list.",
           "items": {
-            "type": "string"
-          }
+            "type": "string",
+            "enum": [
+              "ALTER_DROP_COLUMN",
+              "AMBIGUOUS_COLUMN",
+              "BETWEEN_DATETIME",
+              "CARTESIAN_JOIN",
+              "CASE_NO_ELSE",
+              "CORRELATED_SUBQUERY",
+              "COUNT_COLUMN_SEMANTICS",
+              "COUNT_FOR_EXISTS",
+              "DDL_IN_APP",
+              "DELETE_NO_WHERE",
+              "DEPRECATED_MYSQL",
+              "DESTRUCTIVE_DDL",
+              "ERROR_DISCLOSURE",
+              "EZSQL_CACHE_BYPASS",
+              "EZSQL_DEPRECATED_METHOD",
+              "EZSQL_ERROR_SUPPRESSION",
+              "EZSQL_NO_ESCAPE",
+              "FILE_OPERATION",
+              "FUNCTION_ON_COLUMN",
+              "GROUP_BY_NON_AGGREGATED",
+              "HARDCODED_CREDENTIALS",
+              "HAVING_NO_GROUP_BY",
+              "INFO_SCHEMA_ACCESS",
+              "INSERT_NO_COLUMNS",
+              "LARAVEL_RAW_NO_BINDING",
+              "LARGE_OFFSET",
+              "LEADING_WILDCARD",
+              "LIMIT_NO_ORDER_BY",
+              "MIXED_AND_OR_PRECEDENCE",
+              "N_PLUS_ONE",
+              "NOT_IN_NULLABLE",
+              "NULL_COMPARISON",
+              "OLD_STYLE_JOIN",
+              "OR_EXPLOSION",
+              "ORDER_BY_RAND",
+              "PLAINTEXT_PASSWORD",
+              "REDUNDANT_DISTINCT",
+              "RENAME_TABLE",
+              "REPLACE_STATEMENT",
+              "SELECT_FOR_UPDATE_NO_TX",
+              "SELECT_STAR",
+              "SPRINTF_TAINT",
+              "SQL_INJECTION",
+              "STACKED_QUERIES",
+              "SUGGEST_CTE",
+              "SUGGEST_EXPLICIT_COLUMNS",
+              "SUGGEST_KEYSET_PAGINATION",
+              "SUGGEST_PREPARED_STMT",
+              "TIMING_ATTACK",
+              "UNION_VS_UNION_ALL",
+              "UPDATE_NO_WHERE",
+              "WPDB_NO_PREPARE"
+            ],
+            "enumDescriptions": [
+              "safety, error: ALTER TABLE ... DROP [COLUMN] col. Dropping indexes, keys and constraints is not reported.",
+              "correctness, info: Unqualified common column (id, name, status, ...) in a query that joins several tables (any JOIN type or comma join).",
+              "correctness, info: BETWEEN 'YYYY-MM-DD' AND 'YYYY-MM-DD' misses the last day on DATETIME columns.",
+              "performance, warning: Comma-separated tables in FROM without any WHERE clause.",
+              "correctness, info: CASE expression without ELSE returns NULL for unmatched rows.",
+              "performance, warning: A subquery references a table alias of an enclosing query. Info for EXISTS / IN subqueries, which optimizers usually turn into semi-joins.",
+              "correctness, info: COUNT(column) skips NULLs; COUNT(*), COUNT(1) and COUNT(DISTINCT ...) are not reported.",
+              "performance, info: SELECT COUNT(*) whose result the PHP code compares with 0 / 1 (an existence check).",
+              "security, error: GRANT / REVOKE privilege management in application code.",
+              "safety, error: DELETE without a WHERE clause at the statement level (CTE and subquery WHERE clauses do not count). Same downgrades as UPDATE_NO_WHERE; not reported for DELETE t FROM t JOIN u ON ...",
+              "security, error: The query is sent with a mysql_* function, removed in PHP 7.",
+              "safety, error: DROP TABLE / DROP DATABASE / DROP SCHEMA / TRUNCATE [TABLE] statements (not the TRUNCATE() function).",
+              "safety, warning: A database error (getMessage(), errorInfo, mysqli_error(), ...) is printed to the client by echo/print/die/exit/var_dump/... in the same statement. Logging is not reported.",
+              "performance, warning: ezSQL: RAND() (warning) or time functions such as NOW() (info) defeat the query cache. ORDER BY RAND() is reported only as ORDER_BY_RAND.",
+              "best-practice, warning: ezSQL debug() / vardump() in production code. (mysql_* functions are DEPRECATED_MYSQL.)",
+              "best-practice, warning: ezSQL hide_errors() call.",
+              "security, warning: An ezSQL query has dynamic values of unknown origin without $db->escape() (user input is reported as SQL_INJECTION).",
+              "security, error: File access from SQL: LOAD_FILE(), INTO OUTFILE, INTO DUMPFILE.",
+              "performance, warning: A function (DATE, LOWER, COALESCE, ...) wraps a column inside a WHERE or JOIN ... ON condition. Functions on constants and in ORDER BY / SELECT are not reported.",
+              "correctness, warning: SELECT column that is neither aggregated nor grouped (aliases, positions and GROUP BY primary key are understood).",
+              "security, error: A credential column (password, secret, token, api_key, ...) is compared with or set to a literal value. Interpolated, concatenated and placeholder values are ignored.",
+              "correctness, warning: HAVING without GROUP BY and without aggregates (use WHERE). Info when it filters a SELECT alias (MySQL extension); not reported for HAVING COUNT(*) > n.",
+              "security, warning: Query reads information_schema metadata.",
+              "safety, warning: INSERT INTO table VALUES (...) without a column list.",
+              "security, warning: A Laravel raw method (raw, whereRaw, selectRaw, orderByRaw, havingRaw, unprepared, ...) has dynamic parts of unknown origin and no bindings.",
+              "performance, warning: OFFSET >= 1000 (OFFSET n or MySQL LIMIT n, m). The suggestion carries the keyset pagination advice.",
+              "performance, warning: LIKE '%...' (also LIKE CONCAT('%', ...)) cannot use an index.",
+              "correctness, info: LIMIT without ORDER BY in a SELECT. Not reported for single-row results: aggregate-only SELECTs, LIMIT 1 key lookups (WHERE id = ...) and SELECT 1 ... LIMIT 1 probes.",
+              "correctness, warning: AND and OR at the same parenthesis level of a WHERE / HAVING / ON condition (BETWEEN ... AND does not count).",
+              "performance, warning: Query executed inside a loop body. A query that is the source of foreach (...) runs once and is not reported.",
+              "correctness, info: NOT IN (subquery) returns nothing if the subquery yields NULL. Literal lists are not reported.",
+              "correctness, error: Comparison with NULL using =, !=, <>, <, >, <=, >= (never true). Assignments such as SET col = NULL are not comparisons.",
+              "performance, info: Comma join with the join condition in WHERE (FROM a, b WHERE ...).",
+              "performance, warning: Three or more OR operators in one query.",
+              "performance, warning: ORDER BY RAND() / RANDOM() / NEWID() sorts the whole table. On ezSQL the message also notes the cache bypass.",
+              "security, warning: A password column is compared inside SQL (plaintext or with MD5()/SHA1()-style hashing) instead of password_verify() in PHP.",
+              "correctness, info: SELECT DISTINCT with GROUP BY when every GROUP BY expression is selected.",
+              "safety, warning: RENAME TABLE or ALTER TABLE ... RENAME TO in application code.",
+              "safety, warning: REPLACE INTO deletes conflicting rows before inserting.",
+              "best-practice, warning: Locking read (FOR UPDATE, FOR SHARE, LOCK IN SHARE MODE) with no transaction start in the enclosing code. Info when only a few surrounding lines are known.",
+              "performance, warning: SELECT * in the outer query (EXISTS (SELECT * ...) is fine). A star only inside subqueries is reported as SUGGEST_EXPLICIT_COLUMNS instead.",
+              "security, warning: sprintf() with %s puts a dynamic value of unknown origin into the SQL without escaping or binding (user input is reported as SQL_INJECTION).",
+              "security, error: User input (request data, cookies, headers, ...) flows into the SQL text, including through prepare() with concatenation or escaping outside quotes. Error for client-controlled input, warning for environment values, info for session data.",
+              "security, error: Several SQL statements separated by ';' in one query string.",
+              "best-practice, info: Subqueries nested two or more levels deep; CTEs need MySQL 8.0+ / MariaDB 10.2+.",
+              "best-practice, info: SELECT * only inside subqueries / CTEs / derived tables (an outer SELECT * is SELECT_STAR).",
+              "best-practice, info: OFFSET between 100 and 999. From 1000 on the advice is part of LARGE_OFFSET.",
+              "best-practice, info: Query built with PHP values ($var, {$expr}, sprintf) and no binding. Dropped when SQL_INJECTION, SPRINTF_TAINT, WPDB_NO_PREPARE, LARAVEL_RAW_NO_BINDING or EZSQL_NO_ESCAPE reports the same query.",
+              "security, error: SLEEP() / BENCHMARK() calls, typical of time-based SQL injection.",
+              "performance, info: UNION (implicit DISTINCT) where UNION ALL may be enough.",
+              "safety, error: UPDATE without a WHERE clause at the statement level. Warning when the WHERE is always true (1=1) or the filter seems to come from a dynamic part; info when only LIMIT bounds it; not reported for UPDATE a JOIN b ON ...",
+              "security, warning: A $wpdb query has dynamic parts of unknown origin and is not wrapped in $wpdb->prepare() (user input is reported as SQL_INJECTION)."
+            ]
+          },
+          "uniqueItems": true
         }
       }
     },
@@ -225,7 +483,7 @@
     "package": "npm run check-types && npm run lint && node esbuild.js --production",
     "compile-tests": "tsc -p . --outDir out",
     "watch-tests": "tsc -p . -w --outDir out",
-    "pretest": "npm run compile-tests && npm run compile && npm run lint",
+    "pretest": "npm run compile-tests && npm run compile",
     "check-types": "tsc --noEmit",
     "lint": "eslint src",
     "test": "vscode-test"
@@ -233,20 +491,24 @@
   "devDependencies": {
     "@types/mocha": "^10.0.10",
     "@types/node": "22.x",
-    "@types/pg": "^8.15.5",
-    "@types/vscode": "^1.103.0",
-    "@typescript-eslint/eslint-plugin": "^8.39.0",
-    "@typescript-eslint/parser": "^8.39.0",
-    "@vscode/test-cli": "^0.0.11",
-    "@vscode/test-electron": "^2.5.2",
-    "esbuild": "^0.25.8",
-    "eslint": "^9.32.0",
-    "npm-run-all": "^4.1.5",
-    "typescript": "^5.9.2"
+    "@types/pg": "^8.23.1",
+    "@types/vscode": "~1.103.0",
+    "@typescript-eslint/eslint-plugin": "^8.77.0",
+    "@typescript-eslint/parser": "^8.77.0",
+    "@vscode/test-cli": "^0.0.16",
+    "@vscode/test-electron": "^3.1.0",
+    "esbuild": "^0.28.2",
+    "eslint": "^10.17.0",
+    "npm-run-all2": "^9.1.0",
+    "typescript": "~6.0.3"
   },
   "dependencies": {
-    "mysql2": "^3.14.4",
-    "pg": "^8.16.3",
-    "php-parser": "^3.2.5"
+    "mysql2": "^3.27.0",
+    "pg": "^8.23.1",
+    "php-parser": "^3.7.0"
+  },
+  "overrides": {
+    "glob": "^15.0.10",
+    "minimatch": "^11.0.22"
   }
 }

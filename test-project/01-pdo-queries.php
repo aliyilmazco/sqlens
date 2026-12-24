@@ -42,7 +42,7 @@ $pdo->query("INSERT INTO comments (body) VALUES ('" . $_POST['comment'] . "')");
 $search = $_REQUEST['q'];
 $pdo->query("SELECT * FROM products WHERE name LIKE '%" . $search . "%'");
 
-// $_COOKIE in query - MEDIUM RISK
+// $_COOKIE in query - HIGH RISK (the browser sends whatever its user likes)
 $pdo->query("SELECT * FROM sessions WHERE token = '" . $_COOKIE['session_id'] . "'");
 
 

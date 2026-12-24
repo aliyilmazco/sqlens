@@ -1,55 +1,31 @@
-import { SQLDetector } from "../src/analysis/sqlDetect";
-import { AntiPatternDetector } from "../src/analysis/antiPatterns";
-import { TaintAnalyzer } from "../src/analysis/taint";
+/**
+ * Prints what SQLens finds in the PHP files of this folder:
+ *
+ *   npx esbuild test-project/run-test.ts --bundle --platform=node --outfile=out/run-test.js
+ *   node out/run-test.js
+ */
+
 import * as fs from "fs";
 import * as path from "path";
+import { AntiPatternDetector } from "../src/analysis/antiPatterns";
+import { SQLDetector } from "../src/analysis/sqlDetect";
+import { IgnoreComments } from "../src/analysis/suppression";
 
+const folder = path.join(process.cwd(), "test-project");
 const detector = new SQLDetector();
-const antiDetector = new AntiPatternDetector();
-const taintAnalyzer = new TaintAnalyzer();
+const rules = new AntiPatternDetector();
+const totals = { queries: 0, error: 0, warning: 0, info: 0 };
 
-const testDir = path.join(process.cwd(), "test-project");
-const files = fs.readdirSync(testDir).filter((f) => f.endsWith(".php"));
-
-let totalQueries = 0;
-let totalSafe = 0;
-let totalRisky = 0;
-let totalAntiPatterns = 0;
-let totalTaintFlows = 0;
-
-files.forEach((file) => {
-  const code = fs.readFileSync(path.join(testDir, file), "utf-8");
-  const result = detector.detectSQLInDocument(code);
-
-  let antiPatternCount = 0;
-  result.queries.forEach((q) => {
-    antiPatternCount += antiDetector.detectAntiPatterns(q).length;
-  });
-
-  const flows = taintAnalyzer.analyzeTaintFlow(code, result.queries);
-
-  console.log(`${file}:`);
-  console.log(`  Queries: ${result.totalQueries} (safe: ${result.safeQueries}, risky: ${result.riskyQueries})`);
-  console.log(`  Anti-patterns: ${antiPatternCount}`);
-  console.log(`  Taint flows: ${flows.length}`);
-
-  totalQueries += result.totalQueries;
-  totalSafe += result.safeQueries;
-  totalRisky += result.riskyQueries;
-  totalAntiPatterns += antiPatternCount;
-  totalTaintFlows += flows.length;
-});
-
-console.log("\n=== TOPLAM ===");
-console.log(`Toplam sorgu: ${totalQueries}`);
-console.log(`Guvenli: ${totalSafe}`);
-console.log(`Riskli: ${totalRisky}`);
-console.log(`Anti-pattern: ${totalAntiPatterns}`);
-console.log(`Taint flow: ${totalTaintFlows}`);
-
-if (totalQueries === 0) {
-  console.error("\nHATA: Hic sorgu tespit edilemedi!");
-  process.exit(1);
+for (const file of fs.readdirSync(folder).filter((name) => name.endsWith(".php"))) {
+	const source = fs.readFileSync(path.join(folder, file), "utf8");
+	const { queries } = detector.detectSQLInDocument(source);
+	const comments = new IgnoreComments(source);
+	console.log(`${file}: ${queries.length} queries`);
+	totals.queries += queries.length;
+	for (const query of queries) {
+		const findings = rules.detectAntiPatterns(query).filter(({ type }) => !comments.isIgnored(type, query));
+		findings.forEach(({ severity }) => totals[severity]++);
+		console.log(`  line ${query.line}: ${findings.map(({ type, severity }) => `${type} (${severity})`).join(", ") || "nothing"}`);
+	}
 }
-
-console.log("\nSONUC: Tum dosyalar basariyla analiz edildi.");
+console.log(`${totals.queries} queries: ${totals.error} errors, ${totals.warning} warnings, ${totals.info} hints`);
